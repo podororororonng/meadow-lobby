@@ -1,0 +1,16 @@
+{
+  "name": "meadow-arena-global-lobby",
+  "version": "1.6.2",
+  "description": "MeadowArena global lobby presence, chat, public room registry and private invitations (combat uses Unity Relay)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test_lobby.cjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
