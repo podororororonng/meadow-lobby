@@ -1,79 +1,863 @@
 "use strict";
-// Global presence / room discovery. Gameplay stays on Unity Relay (no frame forwarding).
-const http=require("http"),crypto=require("crypto"),{WebSocketServer}=require("ws");
-const PORT=Number(process.env.PORT||8080),MAX=200,players=new Map(), watching=new Map(), pending=new Map(), ips=new Map();
-const text=(v,n=32)=>typeof v==="string"?v.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069<>]/g,"").trim().slice(0,n):"";
-const int=(v,a,b)=>Number.isFinite(v)?Math.max(a,Math.min(b,Math.floor(v))):a;
-const code=v=>typeof v==="string"&&/^[A-Z0-9]{4,12}$/.test(v)?v:"";
-const send=(ws,v)=>{if(ws.readyState===1&&ws.bufferedAmount<262144)try{ws.send(JSON.stringify(v))}catch{}else if(ws.bufferedAmount>=262144)ws.terminate()};
-const broadcast=(v,except="")=>{for(const p of players.values())if(p.id!==except)send(p.ws,v)};
-const peer=p=>({id:p.id,nickname:p.nickname,charIdx:p.charIdx,skinIdx:p.skinIdx,x:p.x,facing:p.facing,walking:p.walking,cafe:p.cafe,wins:0,losses:0,status:p.status,spectateHost:p.spectateHost,opponentName:p.opponentName});
-const rooms=()=>[...players.values()].filter(p=>p.code&&Date.now()-p.lastState<8000).map(p=>({id:p.id,roomName:p.roomName,hostName:p.nickname,code:p.code,playerCount:1,maxPlayers:2}));
-const publish=()=>broadcast({type:"rooms",rooms:rooms()});
-const server=http.createServer((req,res)=>{
- if(req.url==="/"||req.url==="/health"||req.url==="/ping"){
-  res.writeHead(200,{"Content-Type":"application/json; charset=utf-8"});
-  res.end(JSON.stringify({status:"ok",protocol:"MA62",onlinePlayers:players.size,publicRooms:rooms().length}));
- }else{res.writeHead(404);res.end("Not found")}
-});
-const wss=new WebSocketServer({server,maxPayload:8192,perMessageDeflate:false});
-wss.on("connection",(ws,req)=>{
- const ip=req.socket.remoteAddress||"unknown"; const limit=Number(process.env.MAX_PER_IP)||200;
- if((ips.get(ip)||0)>=limit){ws.close(1013);return}
- if(players.size>=MAX){send(ws,{type:"error",reason:"LOBBY_FULL"});ws.close(1013);return}
- const id=crypto.randomUUID(),p={id,ws,nickname:"Player",charIdx:0,skinIdx:0,x:0,facing:1,walking:false,cafe:false,wins:0,losses:0,code:"",roomName:"",lastState:Date.now(),lastChat:0,lastInvite:0,alive:true,lastMessage:0,burst:0,rateStart:Date.now()};
- p.status="menu";p.spectateHost=false;p.opponentName="";ips.set(ip,(ips.get(ip)||0)+1);players.set(id,p);send(ws,{type:"welcome",id,peers:[...players.values()].filter(x=>x.id!==id).map(peer),rooms:rooms(),protocol:2,onlineCount:players.size});broadcast({type:"presence_count",onlineCount:players.size});broadcast({type:"peer_state",...peer(p)},id);
- ws.on("pong",()=>p.alive=true);
- ws.on("message",(raw,binary)=>{
-  if(binary)return;
-  const now=Date.now();if(now-p.rateStart>=1000){p.rateStart=now;p.burst=0}
-  if(++p.burst>35){if(p.burst>90)ws.close(1008,"rate");return}
-  let m;try{m=JSON.parse(raw.toString("utf8"))}catch{return}
-  if(!m||typeof m!=="object")return;
-  switch(m.type){
-   case "ping":send(ws,{type:"pong",t:Number.isFinite(m.t)?m.t:now});break;
-   case "rooms":send(ws,{type:"rooms",rooms:rooms()});break;
-   case "state":{
-    if(now-p.lastMessage<70)return;p.lastMessage=now;p.lastState=now;
-    const old=p.code+"|"+p.roomName+"|"+p.nickname;
-    p.nickname=text(m.nickname,20)||"Player";p.cafe=m.cafe===true;p.charIdx=int(m.charIdx,0,5);p.skinIdx=int(m.skinIdx,0,7);
-    p.x=Number.isFinite(m.x)?Math.max(-39.5,Math.min(39.5,m.x)):0;p.facing=m.facing===-1?-1:1;p.walking=m.walking===true;
-    p.status=["cafe","single","match","spectating","waiting","menu"].includes(m.status)?m.status:p.cafe?"cafe":"menu";p.opponentName=text(m.opponentName,24);if(p.spectateHost&&!(p.status==="match"&&m.spectateHost===true))endWatch(id);p.spectateHost=p.status==="match"&&m.spectateHost===true;
-    p.code=code(m.code);p.roomName=p.code?(text(m.roomName,28)||p.nickname+" room"):"";
-    broadcast({type:"peer_state",...peer(p)},id);
-    if(old!==p.code+"|"+p.roomName+"|"+p.nickname)publish();break;
-   }
-   case "chat":{
-    const message=text(m.text,120);if(!message||now-p.lastChat<600)return;p.lastChat=now;
-    broadcast({type:"chat",id,nickname:p.nickname,text:message,status:p.status});break;
-   }
-   case "whisper":{const q=players.get(m.target),message=text(m.text,120);if(!q||q===p||!message||now-p.lastChat<600)break;p.lastChat=now;const packet={type:"whisper",id,target:q.id,nickname:p.nickname,targetName:q.nickname,text:message,status:p.status};send(ws,packet);send(q.ws,packet);break;}
-   case "spectate_join":{let q=players.get(m.target);if(q&&!q.spectateHost){const matches=[...players.values()].filter(h=>h.spectateHost&&h.nickname===q.opponentName&&h.opponentName===q.nickname);q=matches.length===1?matches[0]:null}if(!q||q===p||!q.spectateHost||watchCount(q.id)>=4||now-p.lastInvite<3000){send(ws,{type:"spectate_end"});break}p.lastInvite=now;leaveWatch(id);watching.set(id,q.id);notify(q.id);break;}
-   case "spectate_leave":leaveWatch(id);break;
-   case "spectate_state":{if(!p.spectateHost||now-(p.lastSnapshot||0)<50||!m.snapshot||typeof m.snapshot!=="object"||Array.isArray(m.snapshot))break;p.lastSnapshot=now;const snapshot=Object.create(null);for(const [k,v] of Object.entries(m.snapshot)){if(k.length>32)continue;if(typeof v==="number"&&Number.isFinite(v))snapshot[k]=Math.max(-100000,Math.min(100000,v));else if(typeof v==="string")snapshot[k]=text(v,64);else if(typeof v==="boolean")snapshot[k]=v;}for(const [viewer,host] of watching)if(host===id&&players.has(viewer))send(players.get(viewer).ws,{type:"spectate_state",id,snapshot});break;}
-   case "duel_invite":{
-    const q=players.get(m.target),c=code(m.code);
-    if(!q||q===p||["match","spectating","waiting"].includes(q.status)||!c||now-p.lastInvite<3000){send(ws,{type:"error",reason:"대전 신청 불가"});return}
-    p.lastInvite=now;pending.set(id+"|"+q.id,now+18000);send(q.ws,{type:"duel_invite",id,nickname:p.nickname,code:c});send(ws,{type:"duel_sent",target:q.id});break;
-   }
-   case "duel_decline":{
-    if(now-p.lastInvite<1000)return;p.lastInvite=now;
-    const q=players.get(m.target);if(q&&q!==p&&pending.get(q.id+"|"+id)>now){pending.delete(q.id+"|"+id);send(q.ws,{type:"duel_decline",id,nickname:p.nickname});}break;
-   }
+// MeadowArena v2.00 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
+// Zero new dependencies: uses only built-in http, crypto, fs, path + existing ws.
+// Combat gameplay stays on encrypted Unity Relay (no frame forwarding).
+
+const http = require("http");
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+const { WebSocketServer } = require("ws");
+
+const PORT = Number(process.env.PORT || 8080);
+const MAX_USERS = 200;
+const ELO_START = 1500;
+const ELO_MIN = 100;
+const ELO_MAX = 3500;
+const PLACEMENT_SETS = 10;
+const K_PLACEMENT = 48;
+const K_NORMAL = 32;
+const INACTIVE_SEC = 30 * 86400;
+
+const DB_FILE = process.env.MEADOW_LADDER_DB || path.join(__dirname, "meadow_ladder_db.json");
+
+const players = new Map();       // sessionId -> live session
+const watching = new Map();      // viewerSid -> hostSid
+const pending = new Map();       // "fromSid|toSid" -> expireMs
+const pendingMatches = new Map();// matchId -> { ts, reports: Map(pid -> rep) }
+const ips = new Map();           // ip -> count
+
+// Persistent all-time player database (JSON, atomic save)
+let ladderDb = { players: {}, matches: {} };
+try {
+  if (fs.existsSync(DB_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+    if (parsed && typeof parsed === "object") {
+      ladderDb.players = parsed.players && typeof parsed.players === "object" ? parsed.players : {};
+      ladderDb.matches = parsed.matches && typeof parsed.matches === "object" ? parsed.matches : {};
+    }
   }
- });
- const close=()=>{if(!players.delete(id))return;leaveWatch(id);endWatch(id);for(const k of pending.keys())if(k.split("|").includes(id))pending.delete(k);if(ips.get(ip)<=1)ips.delete(ip);else ips.set(ip,ips.get(ip)-1);broadcast({type:"presence_count",onlineCount:players.size});broadcast({type:"peer_left",id});publish()};
- ws.on("close",close);ws.on("error",()=>{try{ws.terminate()}catch{}});
+} catch (e) {
+  console.warn("[DB] Load warning, starting fresh:", e.message);
+}
+
+let saveTimer = null;
+function saveDbSoon() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      const tmp = DB_FILE + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(ladderDb), "utf8");
+      fs.renameSync(tmp, DB_FILE);
+    } catch (e) {
+      console.warn("[DB] Save warning:", e.message);
+    }
+  }, 150);
+}
+
+// ---------- Sanitizers ----------
+const safeText = (v, n = 120) => {
+  if (typeof v !== "string") return "";
+  return v
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\ufeff\u202a-\u202e\u2066-\u2069\u0300-\u036f<>|]/g, "")
+    .trim()
+    .slice(0, n);
+};
+
+const safeNick = (v, n = 16) => {
+  const cleaned = safeText(v, n).replace(/[^\w\u3131-\u318E\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF \-]/g, "").trim();
+  return cleaned.slice(0, n) || "Player";
+};
+
+const safePid = v => {
+  if (typeof v !== "string") return "";
+  const c = v.replace(/[^A-Za-z0-9_\-]/g, "").slice(0, 40);
+  return c.length >= 3 ? c : "";
+};
+
+const safeCsv6 = (v, def = "0,0,0,0,0,0") => {
+  if (typeof v !== "string") return def;
+  const parts = v.split(",");
+  if (parts.length < 6) return def;
+  return parts
+    .slice(0, 6)
+    .map(x => {
+      const n = Number.parseInt(x, 10);
+      return String(Number.isFinite(n) ? Math.max(0, Math.min(999999, n)) : 0);
+    })
+    .join(",");
+};
+
+const safeCc = v => {
+  if (typeof v !== "string") return "GL";
+  const letters = v.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2);
+  return letters.length === 2 ? letters : "GL";
+};
+
+const int = (v, a, b, def = a) => (Number.isFinite(v) ? Math.max(a, Math.min(b, Math.floor(v))) : def);
+const code = v => (typeof v === "string" && /^[A-Z0-9]{4,12}$/.test(v) ? v : "");
+
+const VALID_STATUSES = new Set([
+  "cafe", "single", "training", "ai", "roguelike", "local2p",
+  "match", "coop_training", "spectating", "waiting", "menu", "afk"
+]);
+
+function disambiguateNick(pid, rawNick) {
+  const nick = safeNick(rawNick, 16);
+  if (!pid) return nick;
+  const low = nick.toLowerCase();
+  let dup = false;
+  for (const [opid, rec] of Object.entries(ladderDb.players)) {
+    if (opid !== pid && safeNick(rec.nickname).toLowerCase() === low) {
+      dup = true;
+      break;
+    }
+  }
+  if (!dup) {
+    for (const s of players.values()) {
+      if (s.pid && s.pid !== pid && safeNick(s.nickname).toLowerCase() === low) {
+        dup = true;
+        break;
+      }
+    }
+  }
+  return dup ? `${nick}#${pid.slice(-4)}` : nick;
+}
+
+function getOrCreateDbPlayer(pid, nickname, mainChar, charW, charL, charLv) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  let rec = ladderDb.players[pid];
+  const cwIn = charW ? safeCsv6(charW, "0,0,0,0,0,0") : null;
+  const clIn = charL ? safeCsv6(charL, "0,0,0,0,0,0") : null;
+  const lvIn = charLv ? safeCsv6(charLv, "1,1,1,1,1,1") : null;
+  if (!rec) {
+    rec = {
+      playerId: pid,
+      nickname: safeNick(nickname || "Player", 16),
+      elo: ELO_START,
+      rankedSets: 0,
+      wins: 0,
+      losses: 0,
+      peakElo: ELO_START,
+      mainChar: int(mainChar, 0, 5, 0),
+      lastDelta: 0,
+      recent: [],
+      updatedAt: nowSec,
+      charW: cwIn || "0,0,0,0,0,0",
+      charL: clIn || "0,0,0,0,0,0",
+      charLv: lvIn || "1,1,1,1,1,1",
+      tourneyWins: 0
+    };
+    ladderDb.players[pid] = rec;
+    saveDbSoon();
+    return rec;
+  }
+  let dirty = false;
+  if (nickname) {
+    const clean = safeNick(nickname, 16);
+    if (clean && clean !== rec.nickname) { rec.nickname = clean; dirty = true; }
+  }
+  if (Number.isFinite(mainChar)) {
+    const mc = int(mainChar, 0, 5, rec.mainChar || 0);
+    if (mc !== rec.mainChar) { rec.mainChar = mc; dirty = true; }
+  }
+  if (cwIn && cwIn !== "0,0,0,0,0,0" && cwIn !== rec.charW) { rec.charW = cwIn; dirty = true; }
+  if (clIn && clIn !== "0,0,0,0,0,0" && clIn !== rec.charL) { rec.charL = clIn; dirty = true; }
+  if (lvIn && lvIn !== "1,1,1,1,1,1" && lvIn !== rec.charLv) { rec.charLv = lvIn; dirty = true; }
+  if (dirty) { rec.updatedAt = nowSec; saveDbSoon(); }
+  return rec;
+}
+
+function getLeaderboardPayload() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const onlinePids = new Set();
+  for (const s of players.values()) if (s.pid) onlinePids.add(s.pid);
+
+  const all = Object.values(ladderDb.players)
+    .sort((a, b) => (b.elo - a.elo) || (b.wins - a.wins) || ((b.tourneyWins || 0) - (a.tourneyWins || 0)))
+    .slice(0, 200);
+
+  const nickCounts = new Map();
+  for (const r of all) {
+    const k = safeNick(r.nickname).toLowerCase();
+    nickCounts.set(k, (nickCounts.get(k) || 0) + 1);
+  }
+
+  const entries = all.map((r, i) => {
+    const baseNick = safeNick(r.nickname);
+    const dispNick = (nickCounts.get(baseNick.toLowerCase()) || 0) > 1
+      ? `${baseNick}#${String(r.playerId).slice(-4)}`
+      : baseNick;
+    return {
+      rank: i + 1,
+      playerId: r.playerId,
+      nickname: dispNick,
+      elo: int(r.elo, ELO_MIN, ELO_MAX, ELO_START),
+      rankedSets: int(r.rankedSets, 0, 999999, 0),
+      wins: int(r.wins, 0, 999999, 0),
+      losses: int(r.losses, 0, 999999, 0),
+      peakElo: int(r.peakElo, ELO_MIN, ELO_MAX, ELO_START),
+      mainChar: int(r.mainChar, 0, 5, 0),
+      lastDelta: Number.isFinite(r.lastDelta) ? Math.round(r.lastDelta) : 0,
+      recent: Array.isArray(r.recent) ? r.recent.slice(-5).map(x => (x ? 1 : 0)) : [],
+      inactive: (nowSec - (r.updatedAt || nowSec)) > INACTIVE_SEC,
+      online: onlinePids.has(r.playerId),
+      charW: r.charW || "0,0,0,0,0,0",
+      charL: r.charL || "0,0,0,0,0,0",
+      charLv: r.charLv || "1,1,1,1,1,1",
+      tourneyWins: int(r.tourneyWins || 0, 0, 99999, 0)
+    };
+  });
+  return { type: "leaderboard", entries };
+}
+
+function settleVerifiedMatch(matchId, r1, r2, rulesHash) {
+  if (r1.pid === r2.pid || r1.won === r2.won) return null;
+  if (ladderDb.matches[matchId]) return null;
+
+  const p1 = getOrCreateDbPlayer(r1.pid, r1.nickname, r1.mainChar);
+  const p2 = getOrCreateDbPlayer(r2.pid, r2.nickname, r2.mainChar);
+
+  const k1 = p1.rankedSets < PLACEMENT_SETS ? K_PLACEMENT : K_NORMAL;
+  const k2 = p2.rankedSets < PLACEMENT_SETS ? K_PLACEMENT : K_NORMAL;
+  const e1 = 1 / (1 + Math.pow(10, (p2.elo - p1.elo) / 400));
+  const e2 = 1 - e1;
+  const s1 = r1.won ? 1 : 0;
+  const s2 = 1 - s1;
+
+  let d1 = Math.round(k1 * (s1 - e1));
+  let d2 = Math.round(k2 * (s2 - e2));
+  if (d1 === 0) d1 = r1.won ? 1 : -1;
+  if (d2 === 0) d2 = r2.won ? 1 : -1;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ne1 = Math.max(ELO_MIN, Math.min(ELO_MAX, p1.elo + d1));
+  const ne2 = Math.max(ELO_MIN, Math.min(ELO_MAX, p2.elo + d2));
+  const ad1 = ne1 - p1.elo;
+  const ad2 = ne2 - p2.elo;
+
+  p1.elo = ne1; p1.rankedSets += 1; p1.wins += r1.won ? 1 : 0; p1.losses += r1.won ? 0 : 1;
+  p1.peakElo = Math.max(p1.peakElo || ELO_START, ne1); p1.lastDelta = ad1; p1.updatedAt = nowSec;
+  p1.recent = [...(p1.recent || []), r1.won ? 1 : 0].slice(-5);
+
+  p2.elo = ne2; p2.rankedSets += 1; p2.wins += r2.won ? 1 : 0; p2.losses += r2.won ? 0 : 1;
+  p2.peakElo = Math.max(p2.peakElo || ELO_START, ne2); p2.lastDelta = ad2; p2.updatedAt = nowSec;
+  p2.recent = [...(p2.recent || []), r2.won ? 1 : 0].slice(-5);
+
+  ladderDb.matches[matchId] = {
+    p1: p1.playerId, p2: p2.playerId, winner: r1.won ? p1.playerId : p2.playerId,
+    d1: ad1, d2: ad2, rulesHash: safeText(rulesHash, 40), createdAt: nowSec
+  };
+  saveDbSoon();
+
+  return [
+    [p1.playerId, { type: "elo_update", elo: p1.elo, rankedSets: p1.rankedSets, peakElo: p1.peakElo, lastDelta: ad1, recent: p1.recent }],
+    [p2.playerId, { type: "elo_update", elo: p2.elo, rankedSets: p2.rankedSets, peakElo: p2.peakElo, lastDelta: ad2, recent: p2.recent }]
+  ];
+}
+
+// ---------- Transport Helpers ----------
+const send = (ws, v) => {
+  if (ws.readyState === 1 && ws.bufferedAmount < 262144) {
+    try { ws.send(JSON.stringify(v)); } catch {}
+  } else if (ws.bufferedAmount >= 262144) {
+    try { ws.terminate(); } catch {}
+  }
+};
+const broadcast = (v, except = "") => {
+  for (const p of players.values()) if (p.id !== except) send(p.ws, v);
+};
+
+const peerPayload = p => ({
+  id: p.id,
+  nickname: p.displayNickname || p.nickname,
+  charIdx: p.charIdx,
+  skinIdx: p.skinIdx,
+  x: p.x,
+  facing: p.facing,
+  walking: p.walking,
+  cafe: p.cafe,
+  status: p.status,
+  spectateHost: p.spectateHost,
+  opponentName: p.opponentName,
+  rating: p.authElo != null ? p.authElo : p.rating,
+  wins: p.wins,
+  losses: p.losses,
+  onlineWins: p.onlineWins,
+  onlineLosses: p.onlineLosses,
+  botWins: p.botWins,
+  botLosses: p.botLosses,
+  streak: p.streak,
+  bestStreak: p.bestStreak,
+  charW: p.charW,
+  charL: p.charL,
+  charLv: p.charLv,
+  cc: p.cc,
+  deviceIcon: p.deviceIcon,
+  buildVer: p.buildVer
 });
-const watchCount=id=>[...watching.values()].filter(h=>h===id).length;
-const notify=id=>{const p=players.get(id);if(p)send(p.ws,{type:"spectate_count",count:watchCount(id)})};
-const leaveWatch=id=>{const h=watching.get(id);watching.delete(id);if(h)notify(h)};
-const endWatch=id=>{for(const [v,h] of watching)if(h===id){watching.delete(v);if(players.has(v))send(players.get(v).ws,{type:"spectate_end"})}notify(id)};
-const heartbeat=setInterval(()=>{for(const [k,v] of pending)if(v<Date.now())pending.delete(k);
- for(const p of players.values()){
-  if(!p.alive){p.ws.terminate();continue}
-  p.alive=false;try{p.ws.ping()}catch{}
-  if(p.code&&Date.now()-p.lastState>8000){p.code="";p.roomName="";publish()}
- }
-},10000);heartbeat.unref();
-server.listen(PORT,"0.0.0.0",()=>console.log("MeadowArena MA62 lobby listening",PORT));
+
+const rooms = () =>
+  [...players.values()]
+    .filter(p => p.code && Date.now() - p.lastState < 8000)
+    .map(p => ({ id: p.id, roomName: p.roomName, hostName: p.displayNickname || p.nickname, code: p.code, playerCount: 1, maxPlayers: 2 }));
+
+const publishRooms = () => broadcast({ type: "rooms", rooms: rooms() });
+
+// Match/Spectate chat group isolation
+function getMatchGroup(sid) {
+  const grp = new Set([sid]);
+  const s = players.get(sid);
+  if (!s) return grp;
+  let hostId = null;
+  if (s.status === "match" || s.status === "coop_training") {
+    hostId = s.spectateHost ? sid : null;
+    const oppLow = (s.opponentName || "").trim().toLowerCase();
+    const myLow = (s.displayNickname || s.nickname || "").trim().toLowerCase();
+    for (const [oid, o] of players.entries()) {
+      if (o.status === "match" || o.status === "coop_training") {
+        const oNick = (o.displayNickname || o.nickname || "").trim().toLowerCase();
+        const oOpp = (o.opponentName || "").trim().toLowerCase();
+        if ((oppLow && oNick === oppLow) || (myLow && oOpp === myLow)) {
+          grp.add(oid);
+          if (o.spectateHost) hostId = oid;
+        }
+      }
+    }
+  } else if (s.status === "spectating") {
+    hostId = watching.get(sid) || null;
+    if (hostId && players.has(hostId)) {
+      grp.add(hostId);
+      const hOpp = (players.get(hostId).opponentName || "").trim().toLowerCase();
+      for (const [oid, o] of players.entries()) {
+        if ((o.status === "match" || o.status === "coop_training") && (o.displayNickname || o.nickname || "").trim().toLowerCase() === hOpp) {
+          grp.add(oid);
+        }
+      }
+    }
+  }
+  if (hostId) {
+    for (const [viewer, h] of watching.entries()) {
+      if (h === hostId && players.has(viewer)) grp.add(viewer);
+    }
+  }
+  return grp;
+}
+
+// ---------- Cafe Tournament Coordinator ----------
+let activeTournament = {
+  state: "idle", format: "elim4", roundsToWin: 2, fillAI: true,
+  hostId: "", players: [], matches: [], championName: ""
+};
+const tourneyPayload = () => ({ type: "tourney_state", ...activeTournament });
+
+function buildTourneyBracket() {
+  const list = [...activeTournament.players];
+  const fmt = activeTournament.format;
+  const targetN = fmt === "elim8" ? 8 : 4;
+  if (activeTournament.fillAI && fmt !== "roundrobin") {
+    let aiIdx = 1;
+    while (list.length < targetN) {
+      list.push({ id: `ai_${aiIdx}`, pid: "", nickname: `초원 AI #${aiIdx}`, charIdx: (aiIdx - 1) % 6, isAI: true });
+      aiIdx++;
+    }
+  }
+  activeTournament.players = list;
+  const matches = [];
+  if (fmt === "roundrobin") {
+    let idx = 0;
+    for (let a = 0; a < list.length; a++) {
+      for (let b = a + 1; b < list.length; b++) {
+        matches.push({ matchIdx: idx, roundName: `리그 ${idx + 1}`, p1Idx: a, p2Idx: b, winnerIdx: -1, status: "ready", relayCode: "" });
+        idx++;
+      }
+    }
+  } else {
+    const rName = list.length >= 8 ? "8강" : "4강";
+    for (let k = 0; k < list.length; k += 2) {
+      const p2 = k + 1 < list.length ? k + 1 : -1;
+      matches.push({
+        matchIdx: matches.length,
+        roundName: `${rName} ${Math.floor(k / 2) + 1}`,
+        p1Idx: k,
+        p2Idx: p2,
+        winnerIdx: p2 === -1 ? k : -1,
+        status: p2 === -1 ? "done" : "ready",
+        relayCode: ""
+      });
+    }
+  }
+  activeTournament.matches = matches;
+  activeTournament.state = matches.length > 0 ? "running" : "idle";
+  activeTournament.championName = "";
+}
+
+function awardChampion(champ) {
+  activeTournament.championName = champ.nickname;
+  activeTournament.state = "finished";
+  if (champ.pid && !champ.isAI && ladderDb.players[champ.pid]) {
+    ladderDb.players[champ.pid].tourneyWins = (ladderDb.players[champ.pid].tourneyWins || 0) + 1;
+    saveDbSoon();
+  }
+}
+
+function advanceTourneyIfNeeded() {
+  if (activeTournament.state !== "running") return;
+  const matches = activeTournament.matches;
+  const plist = activeTournament.players;
+  if (!matches.length || !matches.every(m => m.status === "done")) return;
+
+  if (activeTournament.format === "roundrobin") {
+    const wins = new Array(plist.length).fill(0);
+    for (const m of matches) if (m.winnerIdx >= 0) wins[m.winnerIdx]++;
+    let best = 0;
+    for (let i = 1; i < wins.length; i++) if (wins[i] > wins[best]) best = i;
+    awardChampion(plist[best]);
+    return;
+  }
+
+  const lastPrefix = matches[matches.length - 1].roundName.split(" ")[0];
+  const winners = matches.filter(m => m.roundName.startsWith(lastPrefix) && m.winnerIdx >= 0).map(m => m.winnerIdx);
+  if (winners.length <= 1) {
+    if (winners.length === 1) awardChampion(plist[winners[0]]);
+    return;
+  }
+  const nextR = winners.length === 2 ? "결승" : (winners.length <= 4 ? "4강" : "8강");
+  for (let k = 0; k < winners.length; k += 2) {
+    const p1i = winners[k];
+    const p2i = k + 1 < winners.length ? winners[k + 1] : -1;
+    const lbl = nextR === "결승" ? "결승" : `${nextR} ${Math.floor(k / 2) + 1}`;
+    matches.push({
+      matchIdx: matches.length, roundName: lbl, p1Idx: p1i, p2Idx: p2i,
+      winnerIdx: p2i === -1 ? p1i : -1, status: p2i === -1 ? "done" : "ready", relayCode: ""
+    });
+  }
+}
+
+// ---------- Watch Helpers ----------
+const watchCount = id => [...watching.values()].filter(h => h === id).length;
+const notifyWatch = id => { const p = players.get(id); if (p) send(p.ws, { type: "spectate_count", count: watchCount(id) }); };
+const leaveWatch = id => { const h = watching.get(id); watching.delete(id); if (h) notifyWatch(h); };
+const endWatch = id => {
+  for (const [v, h] of watching) {
+    if (h === id) {
+      watching.delete(v);
+      if (players.has(v)) send(players.get(v).ws, { type: "spectate_end" });
+    }
+  }
+  notifyWatch(id);
+};
+
+// ---------- HTTP + WebSocket Server ----------
+const server = http.createServer((req, res) => {
+  if (req.url === "/" || req.url === "/health" || req.url === "/ping") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({
+      status: "ok",
+      protocol: "MA200",
+      onlinePlayers: players.size,
+      totalRegistered: Object.keys(ladderDb.players).length,
+      publicRooms: rooms().length
+    }));
+  } else {
+    res.writeHead(404);
+    res.end("Not found");
+  }
+});
+
+const wss = new WebSocketServer({ server, maxPayload: 8192, perMessageDeflate: false });
+
+wss.on("connection", (ws, req) => {
+  const ip = req.socket.remoteAddress || "unknown";
+  const limit = Number(process.env.MAX_PER_IP) || 200;
+  if ((ips.get(ip) || 0) >= limit) { ws.close(1013); return; }
+  if (players.size >= MAX_USERS) { send(ws, { type: "error", reason: "LOBBY_FULL" }); ws.close(1013); return; }
+
+  const id = crypto.randomUUID();
+  const p = {
+    id, ws, pid: "", authElo: null,
+    nickname: "Player", displayNickname: "Player",
+    charIdx: 0, skinIdx: 0, x: 0, facing: 1, walking: false, cafe: false,
+    status: "menu", spectateHost: false, opponentName: "",
+    rating: ELO_START, wins: 0, losses: 0, onlineWins: 0, onlineLosses: 0,
+    botWins: 0, botLosses: 0, streak: 0, bestStreak: 0,
+    charW: "0,0,0,0,0,0", charL: "0,0,0,0,0,0", charLv: "1,1,1,1,1,1",
+    cc: "GL", deviceIcon: 0, buildVer: 0,
+    code: "", roomName: "", lastState: Date.now(), lastChat: 0, lastInvite: 0,
+    alive: true, lastMessage: 0, burst: 0, rateStart: Date.now()
+  };
+
+  ips.set(ip, (ips.get(ip) || 0) + 1);
+  players.set(id, p);
+
+  send(ws, {
+    type: "welcome",
+    id,
+    peers: [...players.values()].filter(x => x.id !== id).map(peerPayload),
+    rooms: rooms(),
+    protocol: 2,
+    onlineCount: players.size
+  });
+  send(ws, tourneyPayload());
+  broadcast({ type: "presence_count", onlineCount: players.size });
+  broadcast({ type: "peer_state", ...peerPayload(p) }, id);
+
+  ws.on("pong", () => (p.alive = true));
+  ws.on("message", (raw, binary) => {
+    if (binary) return;
+    const now = Date.now();
+    if (now - p.rateStart >= 1000) { p.rateStart = now; p.burst = 0; }
+    if (++p.burst > 40) { if (p.burst > 100) ws.close(1008, "rate"); return; }
+
+    let m;
+    try { m = JSON.parse(raw.toString("utf8")); } catch { return; }
+    if (!m || typeof m !== "object") return;
+
+    switch (m.type) {
+      case "ping":
+        send(ws, { type: "pong", t: Number.isFinite(m.t) ? m.t : now });
+        break;
+
+      case "rooms":
+        send(ws, { type: "rooms", rooms: rooms() });
+        break;
+
+      case "register_profile": {
+        const pid = safePid(m.playerId);
+        if (!pid) break;
+        p.pid = pid;
+        const rec = getOrCreateDbPlayer(pid, m.nickname || p.nickname, m.mainChar, m.charW, m.charL, m.charLv);
+        p.authElo = rec.elo;
+        p.rating = rec.elo;
+        p.nickname = rec.nickname;
+        p.displayNickname = disambiguateNick(pid, rec.nickname);
+        p.charW = rec.charW;
+        p.charL = rec.charL;
+        p.charLv = rec.charLv;
+        send(ws, {
+          type: "profile_sync",
+          elo: rec.elo,
+          rankedSets: rec.rankedSets,
+          peakElo: rec.peakElo,
+          lastDelta: rec.lastDelta,
+          recent: rec.recent || []
+        });
+        broadcast({ type: "peer_state", ...peerPayload(p) }, id);
+        send(ws, tourneyPayload());
+        break;
+      }
+
+      case "leaderboard_req":
+        send(ws, getLeaderboardPayload());
+        break;
+
+      case "match_report": {
+        for (const [mk, mv] of pendingMatches) if (now - mv.ts > 600000) pendingMatches.delete(mk);
+        const pid = p.pid || safePid(m.playerId);
+        const matchId = safePid(m.matchId);
+        const oppId = safePid(m.opponentId);
+        if (!pid || !matchId || !oppId || pid === oppId) break;
+        const rep = {
+          pid, sid: id, nickname: p.displayNickname || p.nickname,
+          won: m.won === true, mainChar: int(m.mainChar, 0, 5, 0),
+          rulesHash: safeText(m.rulesHash, 40)
+        };
+        let entry = pendingMatches.get(matchId);
+        if (!entry) {
+          entry = { ts: now, reports: new Map([[pid, rep]]) };
+          pendingMatches.set(matchId, entry);
+        } else {
+          entry.reports.set(pid, rep);
+          if (entry.reports.size >= 2) {
+            const arr = [...entry.reports.values()];
+            pendingMatches.delete(matchId);
+            const settled = settleVerifiedMatch(matchId, arr[0], arr[1], rep.rulesHash);
+            if (settled) {
+              for (const [spid, upd] of settled) {
+                for (const sess of players.values()) {
+                  if (sess.pid === spid) {
+                    sess.authElo = upd.elo;
+                    sess.rating = upd.elo;
+                    send(sess.ws, upd);
+                  }
+                }
+              }
+              broadcast(getLeaderboardPayload());
+            }
+          }
+        }
+        break;
+      }
+
+      case "state": {
+        if (now - p.lastMessage < 70) return;
+        p.lastMessage = now;
+        p.lastState = now;
+        const old = p.code + "|" + p.roomName + "|" + p.displayNickname;
+
+        p.nickname = safeNick(m.nickname, 16);
+        p.displayNickname = p.pid ? disambiguateNick(p.pid, p.nickname) : p.nickname;
+        p.cafe = m.cafe === true;
+        p.charIdx = int(m.charIdx, 0, 5, 0);
+        p.skinIdx = int(m.skinIdx, 0, 7, 0);
+        p.x = Number.isFinite(m.x) ? Math.max(-39.5, Math.min(39.5, m.x)) : 0;
+        p.facing = m.facing === -1 ? -1 : 1;
+        p.walking = m.walking === true;
+        p.status = VALID_STATUSES.has(m.status) ? m.status : (p.cafe ? "cafe" : "menu");
+        p.opponentName = safeText(m.opponentName, 64);
+
+        p.wins = int(m.wins, 0, 999999, p.wins);
+        p.losses = int(m.losses, 0, 999999, p.losses);
+        p.onlineWins = int(m.onlineWins, 0, 999999, p.onlineWins);
+        p.onlineLosses = int(m.onlineLosses, 0, 999999, p.onlineLosses);
+        p.botWins = int(m.botWins, 0, 999999, p.botWins);
+        p.botLosses = int(m.botLosses, 0, 999999, p.botLosses);
+        p.streak = int(m.streak, 0, 9999, p.streak);
+        p.bestStreak = int(m.bestStreak, 0, 9999, p.bestStreak);
+        if (p.authElo == null) p.rating = int(m.rating, ELO_MIN, ELO_MAX, ELO_START);
+        if (m.charW) p.charW = safeCsv6(m.charW, p.charW);
+        if (m.charL) p.charL = safeCsv6(m.charL, p.charL);
+        if (m.charLv) p.charLv = safeCsv6(m.charLv, p.charLv);
+        p.cc = safeCc(m.cc);
+        p.deviceIcon = int(m.deviceIcon, 0, 3, 0);
+        p.buildVer = int(m.buildVer, 0, 99999, 0);
+
+        if (p.pid && (m.charW || m.charL)) {
+          getOrCreateDbPlayer(p.pid, p.nickname, p.charIdx, p.charW, p.charL, p.charLv);
+        }
+
+        if (p.spectateHost && !(p.status === "match" && m.spectateHost === true)) endWatch(id);
+        p.spectateHost = p.status === "match" && m.spectateHost === true;
+        p.code = code(m.code);
+        p.roomName = p.code ? (safeText(m.roomName, 28) || p.displayNickname + " room") : "";
+
+        broadcast({ type: "peer_state", ...peerPayload(p) }, id);
+        if (old !== p.code + "|" + p.roomName + "|" + p.displayNickname) publishRooms();
+        break;
+      }
+
+      case "chat": {
+        const message = safeText(m.text, 120);
+        if (!message || now - p.lastChat < 500) return;
+        p.lastChat = now;
+        const reqScope = m.scope || "";
+        const inMatchState = p.status === "match" || p.status === "coop_training" || p.status === "spectating";
+        const isMatchScope = reqScope === "match" || (reqScope === "" && inMatchState);
+        const pkt = {
+          type: "chat",
+          id,
+          nickname: p.displayNickname || p.nickname,
+          text: message,
+          status: p.status,
+          scope: isMatchScope ? "match" : "lobby"
+        };
+        if (isMatchScope) {
+          for (const sid of getMatchGroup(id)) {
+            const target = players.get(sid);
+            if (target) send(target.ws, pkt);
+          }
+        } else {
+          for (const sess of players.values()) {
+            if (sess.status !== "match" && sess.status !== "coop_training" && sess.status !== "spectating") {
+              send(sess.ws, pkt);
+            }
+          }
+        }
+        break;
+      }
+
+      case "whisper": {
+        const q = players.get(m.target);
+        const message = safeText(m.text, 120);
+        if (!q || q === p || !message || now - p.lastChat < 500) break;
+        p.lastChat = now;
+        const packet = {
+          type: "whisper", id, target: q.id,
+          nickname: p.displayNickname || p.nickname,
+          targetName: q.displayNickname || q.nickname,
+          text: message, status: p.status
+        };
+        send(ws, packet);
+        send(q.ws, packet);
+        break;
+      }
+
+      case "spectate_join": {
+        let q = players.get(m.target);
+        if (q && !q.spectateHost) {
+          const qNick = q.displayNickname || q.nickname;
+          const matches = [...players.values()].filter(h =>
+            h.spectateHost && (h.displayNickname === q.opponentName || h.nickname === q.opponentName) && h.opponentName === qNick
+          );
+          q = matches.length === 1 ? matches[0] : null;
+        }
+        if (!q || q === p || !q.spectateHost || watchCount(q.id) >= 4 || now - p.lastInvite < 2500) {
+          send(ws, { type: "spectate_end" });
+          break;
+        }
+        p.lastInvite = now;
+        leaveWatch(id);
+        watching.set(id, q.id);
+        notifyWatch(q.id);
+        break;
+      }
+
+      case "spectate_leave":
+        leaveWatch(id);
+        break;
+
+      case "spectate_state": {
+        if (!p.spectateHost || now - (p.lastSnapshot || 0) < 50 || !m.snapshot || typeof m.snapshot !== "object" || Array.isArray(m.snapshot)) break;
+        p.lastSnapshot = now;
+        const snapshot = Object.create(null);
+        for (const [k, v] of Object.entries(m.snapshot)) {
+          if (k.length > 32) continue;
+          if (typeof v === "number" && Number.isFinite(v)) snapshot[k] = Math.max(-100000, Math.min(100000, v));
+          else if (typeof v === "string") snapshot[k] = safeText(v, 64);
+          else if (typeof v === "boolean") snapshot[k] = v;
+        }
+        for (const [viewer, host] of watching) {
+          if (host === id && players.has(viewer)) send(players.get(viewer).ws, { type: "spectate_state", id, snapshot });
+        }
+        break;
+      }
+
+      case "duel_invite": {
+        const q = players.get(m.target);
+        const c = code(m.code);
+        if (!q || q === p || ["match", "spectating", "waiting"].includes(q.status) || !c || now - p.lastInvite < 2500) {
+          send(ws, { type: "error", reason: "상대가 대전 불가 상태이거나 잠시 후 다시 시도해주세요." });
+          return;
+        }
+        p.lastInvite = now;
+        pending.set(id + "|" + q.id, now + 18000);
+        send(q.ws, {
+          type: "duel_invite",
+          id,
+          nickname: p.displayNickname || p.nickname,
+          code: c,
+          isCoopTraining: m.isCoopTraining === true,
+          isRanked: m.isRanked !== false,
+          roundsToWin: int(m.roundsToWin, 1, 5, 2),
+          dmgPct: int(m.dmgPct, 50, 200, 100)
+        });
+        send(ws, { type: "duel_sent", target: q.id });
+        break;
+      }
+
+      case "duel_decline": {
+        if (now - p.lastInvite < 1000) return;
+        p.lastInvite = now;
+        const q = players.get(m.target);
+        if (q && q !== p && pending.get(q.id + "|" + id) > now) {
+          pending.delete(q.id + "|" + id);
+          send(q.ws, { type: "duel_decline", id, nickname: p.displayNickname || p.nickname });
+        }
+        break;
+      }
+
+      case "tourney_req":
+        send(ws, tourneyPayload());
+        break;
+
+      case "tourney_create": {
+        if (activeTournament.state === "idle" || activeTournament.state === "finished") {
+          const fmt = ["elim4", "elim8", "roundrobin"].includes(m.format) ? m.format : "elim4";
+          activeTournament = {
+            state: "lobby",
+            format: fmt,
+            roundsToWin: int(m.roundsToWin, 1, 5, 2),
+            fillAI: m.fillAI !== false,
+            hostId: id,
+            players: [{ id, pid: p.pid, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false }],
+            matches: [],
+            championName: ""
+          };
+          broadcast(tourneyPayload());
+        }
+        break;
+      }
+
+      case "tourney_join": {
+        if (activeTournament.state === "lobby") {
+          const maxP = activeTournament.format === "elim8" ? 8 : 6;
+          if (activeTournament.players.length < maxP && !activeTournament.players.some(x => x.id === id)) {
+            activeTournament.players.push({ id, pid: p.pid, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false });
+            broadcast(tourneyPayload());
+          }
+        }
+        break;
+      }
+
+      case "tourney_leave": {
+        if (activeTournament.state === "lobby") {
+          activeTournament.players = activeTournament.players.filter(x => x.id !== id);
+          if (activeTournament.players.length === 0) activeTournament.state = "idle";
+          broadcast(tourneyPayload());
+        }
+        break;
+      }
+
+      case "tourney_start": {
+        if (activeTournament.state === "lobby" && activeTournament.hostId === id) {
+          buildTourneyBracket();
+          broadcast(tourneyPayload());
+        }
+        break;
+      }
+
+      case "tourney_report": {
+        const midx = int(m.matchIdx, -1, 128, -1);
+        const winIdx = int(m.winnerIdx, -1, 16, -1);
+        if (activeTournament.state === "running" && midx >= 0 && midx < activeTournament.matches.length) {
+          const row = activeTournament.matches[midx];
+          if (row.status !== "done" && (winIdx === row.p1Idx || winIdx === row.p2Idx)) {
+            row.winnerIdx = winIdx;
+            row.status = "done";
+            advanceTourneyIfNeeded();
+            broadcast(tourneyPayload());
+            if (activeTournament.state === "finished") broadcast(getLeaderboardPayload());
+          }
+        }
+        break;
+      }
+
+      case "tourney_cancel": {
+        if (activeTournament.hostId === id || activeTournament.state === "finished") {
+          activeTournament = { state: "idle", format: "elim4", roundsToWin: 2, fillAI: true, hostId: "", players: [], matches: [], championName: "" };
+          broadcast(tourneyPayload());
+        }
+        break;
+      }
+    }
+  });
+
+  const close = () => {
+    if (!players.delete(id)) return;
+    leaveWatch(id);
+    endWatch(id);
+    for (const k of pending.keys()) if (k.split("|").includes(id)) pending.delete(k);
+    if ((ips.get(ip) || 0) <= 1) ips.delete(ip);
+    else ips.set(ip, ips.get(ip) - 1);
+    broadcast({ type: "presence_count", onlineCount: players.size });
+    broadcast({ type: "peer_left", id });
+    publishRooms();
+  };
+  ws.on("close", close);
+  ws.on("error", () => { try { ws.terminate(); } catch {} });
+});
+
+const heartbeat = setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of pending) if (v < now) pending.delete(k);
+  for (const p of players.values()) {
+    if (!p.alive) { try { p.ws.terminate(); } catch {} continue; }
+    p.alive = false;
+    try { p.ws.ping(); } catch {}
+    if (p.code && now - p.lastState > 8000) { p.code = ""; p.roomName = ""; publishRooms(); }
+  }
+}, 10000);
+heartbeat.unref();
+
+server.listen(PORT, "0.0.0.0", () => console.log("MeadowArena v2.00 global lobby listening on", PORT));
