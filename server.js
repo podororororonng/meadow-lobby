@@ -405,6 +405,8 @@ const peerPayload = p => ({
   spectateHost: p.spectateHost,
   opponentName: p.opponentName,
   rating: p.authElo != null ? p.authElo : p.rating,
+  rankVerified: p.authElo != null && !!p.pid,
+  rankedSets: p.pid && ladderDb.players[p.pid] ? int(ladderDb.players[p.pid].rankedSets, 0, 999999, 0) : 0,
   wins: p.wins,
   losses: p.losses,
   onlineWins: p.onlineWins,
@@ -751,6 +753,7 @@ wss.on("connection", (ws, req) => {
                     sess.authElo = upd.elo;
                     sess.rating = upd.elo;
                     send(sess.ws, upd);
+                    broadcast({ type: "peer_state", ...peerPayload(sess) }, sess.id);
                   }
                 }
               }
