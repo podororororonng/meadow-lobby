@@ -26,6 +26,10 @@ const CLIENT_IP_HEADER = (process.env.CLIENT_IP_HEADER || (process.env.RENDER ? 
 const META_DAILY_PAIR_CAP = 12;
 
 const DB_FILE = process.env.MEADOW_LADDER_DB || path.join(__dirname, "meadow_ladder_db.json");
+const DB_BACKUP_FILE = DB_FILE + ".bak";
+if (process.env.RENDER && !process.env.MEADOW_LADDER_DB) {
+  console.warn("[DB] WARNING: Running on Render without MEADOW_LADDER_DB pointing to a Persistent Disk. Rank DB will reset on restart/redeploy!");
+}
 
 const players = new Map();       // sessionId -> live session
 const watching = new Map();      // viewerSid -> hostSid
@@ -40,11 +44,12 @@ function createEmptyHeroMeta() {
   return obj;
 }
 
-// Persistent all-time player database (JSON, atomic save)
+// Persistent all-time player database (JSON, atomic save + .bak fallback, NEVER wipes existing records)
 let ladderDb = { players: {}, matches: {}, heroMeta: createEmptyHeroMeta(), matchups: {}, metaMatches: {}, metaDaily: {} };
-try {
-  if (fs.existsSync(DB_FILE)) {
-    const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+for (const candidate of [DB_FILE, DB_BACKUP_FILE]) {
+  try {
+    if (!fs.existsSync(candidate)) continue;
+    const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
     if (parsed && typeof parsed === "object") {
       ladderDb.players = parsed.players && typeof parsed.players === "object" ? parsed.players : {};
       ladderDb.matches = parsed.matches && typeof parsed.matches === "object" ? parsed.matches : {};
@@ -55,10 +60,12 @@ try {
       ladderDb.matchups = parsed.matchups && typeof parsed.matchups === "object" ? parsed.matchups : {};
       ladderDb.metaMatches = parsed.metaMatches && typeof parsed.metaMatches === "object" ? parsed.metaMatches : {};
       ladderDb.metaDaily = parsed.metaDaily && typeof parsed.metaDaily === "object" ? parsed.metaDaily : {};
+      console.log(`[DB] Loaded ${Object.keys(ladderDb.players).length} players from ${candidate}`);
+      break;
     }
+  } catch (e) {
+    console.warn(`[DB] Load warning (${candidate}):`, e.message);
   }
-} catch (e) {
-  console.warn("[DB] Load warning, starting fresh:", e.message);
 }
 
 let saveTimer = null;
@@ -69,6 +76,9 @@ function saveDbSoon() {
     try {
       const tmp = DB_FILE + ".tmp";
       fs.writeFileSync(tmp, JSON.stringify(ladderDb), "utf8");
+      if (fs.existsSync(DB_FILE)) {
+        try { fs.copyFileSync(DB_FILE, DB_BACKUP_FILE); } catch {}
+      }
       fs.renameSync(tmp, DB_FILE);
     } catch (e) {
       console.warn("[DB] Save warning:", e.message);
@@ -148,15 +158,43 @@ function disambiguateNick(pid, rawNick) {
   return dup ? `${nick}#${pid.slice(-4)}` : nick;
 }
 
+function findDbPlayerKey(pid) {
+  if (!pid) return "";
+  if (Object.prototype.hasOwnProperty.call(ladderDb.players, pid)) return pid;
+  const low = pid.toLowerCase();
+  for (const k of Object.keys(ladderDb.players)) {
+    if (k.toLowerCase() === low) return k;
+  }
+  return "";
+}
+
+function syncTourneyPlayerNickname(sid, pid, displayNick) {
+  if (!activeTournament || !Array.isArray(activeTournament.players)) return false;
+  let changed = false;
+  const pidLow = pid ? pid.toLowerCase() : "";
+  for (const tp of activeTournament.players) {
+    if (!tp || tp.isAI) continue;
+    if (tp.id === sid || (pidLow && tp.pid && tp.pid.toLowerCase() === pidLow)) {
+      if (tp.nickname !== displayNick) {
+        tp.nickname = displayNick;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 function getOrCreateDbPlayer(pid, nickname, mainChar, charW, charL, charLv) {
   const nowSec = Math.floor(Date.now() / 1000);
-  let rec = ladderDb.players[pid];
+  const existingKey = findDbPlayerKey(pid);
+  const canonicalPid = existingKey || pid;
+  let rec = existingKey ? ladderDb.players[existingKey] : null;
   const cwIn = charW ? safeCsv6(charW, DEF_CSV_0) : null;
   const clIn = charL ? safeCsv6(charL, DEF_CSV_0) : null;
   const lvIn = charLv ? safeCsv6(charLv, DEF_CSV_1) : null;
   if (!rec) {
     rec = {
-      playerId: pid,
+      playerId: canonicalPid,
       nickname: safeNick(nickname || "Player", 16),
       elo: ELO_START,
       rankedSets: 0,
@@ -172,7 +210,7 @@ function getOrCreateDbPlayer(pid, nickname, mainChar, charW, charL, charLv) {
       charLv: lvIn || DEF_CSV_1,
       tourneyWins: 0
     };
-    ladderDb.players[pid] = rec;
+    ladderDb.players[canonicalPid] = rec;
     saveDbSoon();
     return rec;
   }
@@ -275,8 +313,8 @@ function settleVerifiedMatch(matchId, r1, r2, rulesHash) {
   saveDbSoon();
 
   return [
-    [p1.playerId, { type: "elo_update", elo: p1.elo, rankedSets: p1.rankedSets, peakElo: p1.peakElo, lastDelta: ad1, recent: p1.recent }],
-    [p2.playerId, { type: "elo_update", elo: p2.elo, rankedSets: p2.rankedSets, peakElo: p2.peakElo, lastDelta: ad2, recent: p2.recent }]
+    [p1.playerId, { type: "elo_update", playerId: p1.playerId, elo: p1.elo, rankedSets: p1.rankedSets, peakElo: p1.peakElo, lastDelta: ad1, recent: p1.recent, tourneyWins: p1.tourneyWins || 0 }],
+    [p2.playerId, { type: "elo_update", playerId: p2.playerId, elo: p2.elo, rankedSets: p2.rankedSets, peakElo: p2.peakElo, lastDelta: ad2, recent: p2.recent, tourneyWins: p2.tourneyWins || 0 }]
   ];
 }
 
@@ -655,16 +693,18 @@ wss.on("connection", (ws, req) => {
         break;
 
       case "register_profile": {
-        const pid = safePid(m.playerId);
-        if (!pid) break;
+        const rawPid = safePid(m.playerId);
+        if (!rawPid) break;
+        const pid = findDbPlayerKey(rawPid) || rawPid;
         // Reject duplicate active session for the same playerId (or same IP when MAX_PER_IP <= 1)
         for (const other of players.values()) {
-          if (other.id !== id && other.pid === pid) {
+          if (other.id !== id && other.pid && other.pid.toLowerCase() === pid.toLowerCase()) {
             send(ws, { type: "error", code: "DUPLICATE_SESSION", reason: "같은 계정으로 이미 다른 창이 접속 중입니다. 중복 실행이 차단됩니다." });
             try { ws.close(1008, "duplicate_pid"); } catch {}
             return;
           }
         }
+        const prevNick = ladderDb.players[pid] ? ladderDb.players[pid].nickname : p.nickname;
         p.pid = pid;
         const rec = getOrCreateDbPlayer(pid, m.nickname || p.nickname, m.mainChar, m.charW, m.charL, m.charLv);
         p.authElo = rec.elo;
@@ -674,16 +714,47 @@ wss.on("connection", (ws, req) => {
         p.charW = rec.charW;
         p.charL = rec.charL;
         p.charLv = rec.charLv;
+        const tourneyChanged = syncTourneyPlayerNickname(id, pid, p.displayNickname);
         send(ws, {
           type: "profile_sync",
+          playerId: rec.playerId,
           elo: rec.elo,
           rankedSets: rec.rankedSets,
           peakElo: rec.peakElo,
           lastDelta: rec.lastDelta,
-          recent: rec.recent || []
+          recent: rec.recent || [],
+          tourneyWins: rec.tourneyWins || 0
         });
         broadcast({ type: "peer_state", ...peerPayload(p) }, id);
-        send(ws, tourneyPayload());
+        if (prevNick !== rec.nickname) {
+          broadcast(getLeaderboardPayload());
+          if (p.code) publishRooms();
+        }
+        if (tourneyChanged) broadcast(tourneyPayload());
+        else send(ws, tourneyPayload());
+        break;
+      }
+
+      case "update_nickname": {
+        const rawPid = p.pid || safePid(m.playerId);
+        if (!rawPid) break;
+        const pid = findDbPlayerKey(rawPid) || rawPid;
+        const cleanNick = safeNick(m.nickname, 16);
+        if (!cleanNick) break;
+
+        p.pid = pid;
+        // 기존 레코드의 nickname/updatedAt만 부분 갱신 (ELO, 배치전, 승패, 숙련도, 우승 기록 100% 보존)
+        const rec = getOrCreateDbPlayer(pid, cleanNick);
+        p.authElo = rec.elo;
+        p.rating = rec.elo;
+        p.nickname = rec.nickname;
+        p.displayNickname = disambiguateNick(pid, rec.nickname);
+
+        const tourneyChanged = syncTourneyPlayerNickname(id, pid, p.displayNickname);
+        broadcast({ type: "peer_state", ...peerPayload(p) }, id);
+        broadcast(getLeaderboardPayload());
+        if (p.code) publishRooms();
+        if (tourneyChanged) broadcast(tourneyPayload());
         break;
       }
 
@@ -797,8 +868,13 @@ wss.on("connection", (ws, req) => {
         p.deviceIcon = int(m.deviceIcon, 0, 3, 0);
         p.buildVer = int(m.buildVer, 0, 99999, 0);
 
-        if (p.pid && (m.charW || m.charL)) {
-          getOrCreateDbPlayer(p.pid, p.nickname, p.charIdx, p.charW, p.charL, p.charLv);
+        if (p.pid) {
+          const prevRecNick = ladderDb.players[p.pid] ? ladderDb.players[p.pid].nickname : "";
+          const rec = getOrCreateDbPlayer(p.pid, p.nickname, p.charIdx, m.charW ? p.charW : null, m.charL ? m.charL : null, m.charLv ? m.charLv : null);
+          if (prevRecNick && prevRecNick !== rec.nickname) {
+            if (syncTourneyPlayerNickname(id, p.pid, p.displayNickname)) broadcast(tourneyPayload());
+            broadcast(getLeaderboardPayload());
+          }
         }
 
         if (p.spectateHost && !(p.status === "match" && m.spectateHost === true)) endWatch(id);
