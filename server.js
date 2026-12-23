@@ -19,7 +19,10 @@ const K_PLACEMENT = 48;
 const K_NORMAL = 32;
 const INACTIVE_SEC = 30 * 86400;
 const COMP_HEROES = 9;
-const MAX_PER_IP_DEFAULT = Number(process.env.MAX_PER_IP || 1);
+// 중복 실행 차단은 playerId가 담당한다. IP 제한은 도배 방지용이라 여유 있게 둔다(같은 집/PC방 허용).
+const MAX_PER_IP_DEFAULT = Number(process.env.MAX_PER_IP || 8);
+// 호스팅 프록시 뒤에서는 소켓 주소가 프록시 주소이므로, 플랫폼이 넣어주는 헤더에서 실제 IP를 읽는다.
+const CLIENT_IP_HEADER = (process.env.CLIENT_IP_HEADER || (process.env.RENDER ? "cf-connecting-ip" : process.env.FLY_APP_NAME ? "fly-client-ip" : "")).toLowerCase();
 const META_DAILY_PAIR_CAP = 12;
 
 const DB_FILE = process.env.MEADOW_LADDER_DB || path.join(__dirname, "meadow_ladder_db.json");
@@ -590,7 +593,8 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: 8192, perMessageDeflate: false });
 
 wss.on("connection", (ws, req) => {
-  const ip = req.socket.remoteAddress || "unknown";
+  const forwarded = CLIENT_IP_HEADER ? String(req.headers[CLIENT_IP_HEADER] || "").split(",")[0].trim() : "";
+  const ip = forwarded || req.socket.remoteAddress || "unknown";
   const limit = MAX_PER_IP_DEFAULT;
   if ((ips.get(ip) || 0) >= limit) {
     send(ws, { type: "error", code: "DUPLICATE_SESSION", reason: "같은 IP에서 이미 접속 중입니다. (중복 접속 차단)" });
