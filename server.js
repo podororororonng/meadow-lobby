@@ -1,5 +1,5 @@
 "use strict";
-// MeadowArena v2.00 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
+// MeadowArena v2.01 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
 // Zero new dependencies: uses only built-in http, crypto, fs, path + existing ws.
 // Combat gameplay stays on encrypted Unity Relay (no frame forwarding).
 
@@ -18,6 +18,9 @@ const PLACEMENT_SETS = 10;
 const K_PLACEMENT = 48;
 const K_NORMAL = 32;
 const INACTIVE_SEC = 30 * 86400;
+const COMP_HEROES = 9;
+const MAX_PER_IP_DEFAULT = Number(process.env.MAX_PER_IP || 1);
+const META_DAILY_PAIR_CAP = 12;
 
 const DB_FILE = process.env.MEADOW_LADDER_DB || path.join(__dirname, "meadow_ladder_db.json");
 
@@ -25,16 +28,30 @@ const players = new Map();       // sessionId -> live session
 const watching = new Map();      // viewerSid -> hostSid
 const pending = new Map();       // "fromSid|toSid" -> expireMs
 const pendingMatches = new Map();// matchId -> { ts, reports: Map(pid -> rep) }
+const pendingMeta = new Map();   // matchId -> { ts, reports: Map(pid -> rep) }
 const ips = new Map();           // ip -> count
 
+function createEmptyHeroMeta() {
+  const obj = {};
+  for (let i = 0; i < COMP_HEROES; i++) obj[String(i)] = { w: 0, l: 0, picks: 0 };
+  return obj;
+}
+
 // Persistent all-time player database (JSON, atomic save)
-let ladderDb = { players: {}, matches: {} };
+let ladderDb = { players: {}, matches: {}, heroMeta: createEmptyHeroMeta(), matchups: {}, metaMatches: {}, metaDaily: {} };
 try {
   if (fs.existsSync(DB_FILE)) {
     const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
     if (parsed && typeof parsed === "object") {
       ladderDb.players = parsed.players && typeof parsed.players === "object" ? parsed.players : {};
       ladderDb.matches = parsed.matches && typeof parsed.matches === "object" ? parsed.matches : {};
+      ladderDb.heroMeta = parsed.heroMeta && typeof parsed.heroMeta === "object" ? parsed.heroMeta : createEmptyHeroMeta();
+      for (let i = 0; i < COMP_HEROES; i++) {
+        if (!ladderDb.heroMeta[String(i)]) ladderDb.heroMeta[String(i)] = { w: 0, l: 0, picks: 0 };
+      }
+      ladderDb.matchups = parsed.matchups && typeof parsed.matchups === "object" ? parsed.matchups : {};
+      ladderDb.metaMatches = parsed.metaMatches && typeof parsed.metaMatches === "object" ? parsed.metaMatches : {};
+      ladderDb.metaDaily = parsed.metaDaily && typeof parsed.metaDaily === "object" ? parsed.metaDaily : {};
     }
   }
 } catch (e) {
@@ -76,17 +93,20 @@ const safePid = v => {
   return c.length >= 3 ? c : "";
 };
 
-const safeCsv6 = (v, def = "0,0,0,0,0,0") => {
+const ROSTER_SLOTS = 10;
+const DEF_CSV_0 = "0,0,0,0,0,0,0,0,0,0";
+const DEF_CSV_1 = "1,1,1,1,1,1,1,1,1,1";
+const safeCsv6 = (v, def = DEF_CSV_0) => {
   if (typeof v !== "string") return def;
   const parts = v.split(",");
   if (parts.length < 6) return def;
-  return parts
-    .slice(0, 6)
-    .map(x => {
-      const n = Number.parseInt(x, 10);
-      return String(Number.isFinite(n) ? Math.max(0, Math.min(999999, n)) : 0);
-    })
-    .join(",");
+  const fillVal = def.startsWith("1") ? "1" : "0";
+  const out = [];
+  for (let i = 0; i < ROSTER_SLOTS; i++) {
+    const n = i < parts.length ? Number.parseInt(parts[i], 10) : Number.parseInt(fillVal, 10);
+    out.push(String(Number.isFinite(n) ? Math.max(0, Math.min(999999, n)) : 0));
+  }
+  return out.join(",");
 };
 
 const safeCc = v => {
@@ -128,9 +148,9 @@ function disambiguateNick(pid, rawNick) {
 function getOrCreateDbPlayer(pid, nickname, mainChar, charW, charL, charLv) {
   const nowSec = Math.floor(Date.now() / 1000);
   let rec = ladderDb.players[pid];
-  const cwIn = charW ? safeCsv6(charW, "0,0,0,0,0,0") : null;
-  const clIn = charL ? safeCsv6(charL, "0,0,0,0,0,0") : null;
-  const lvIn = charLv ? safeCsv6(charLv, "1,1,1,1,1,1") : null;
+  const cwIn = charW ? safeCsv6(charW, DEF_CSV_0) : null;
+  const clIn = charL ? safeCsv6(charL, DEF_CSV_0) : null;
+  const lvIn = charLv ? safeCsv6(charLv, DEF_CSV_1) : null;
   if (!rec) {
     rec = {
       playerId: pid,
@@ -140,13 +160,13 @@ function getOrCreateDbPlayer(pid, nickname, mainChar, charW, charL, charLv) {
       wins: 0,
       losses: 0,
       peakElo: ELO_START,
-      mainChar: int(mainChar, 0, 5, 0),
+      mainChar: int(mainChar, 0, ROSTER_SLOTS - 1, 0),
       lastDelta: 0,
       recent: [],
       updatedAt: nowSec,
-      charW: cwIn || "0,0,0,0,0,0",
-      charL: clIn || "0,0,0,0,0,0",
-      charLv: lvIn || "1,1,1,1,1,1",
+      charW: cwIn || DEF_CSV_0,
+      charL: clIn || DEF_CSV_0,
+      charLv: lvIn || DEF_CSV_1,
       tourneyWins: 0
     };
     ladderDb.players[pid] = rec;
@@ -159,12 +179,12 @@ function getOrCreateDbPlayer(pid, nickname, mainChar, charW, charL, charLv) {
     if (clean && clean !== rec.nickname) { rec.nickname = clean; dirty = true; }
   }
   if (Number.isFinite(mainChar)) {
-    const mc = int(mainChar, 0, 5, rec.mainChar || 0);
+    const mc = int(mainChar, 0, ROSTER_SLOTS - 1, rec.mainChar || 0);
     if (mc !== rec.mainChar) { rec.mainChar = mc; dirty = true; }
   }
-  if (cwIn && cwIn !== "0,0,0,0,0,0" && cwIn !== rec.charW) { rec.charW = cwIn; dirty = true; }
-  if (clIn && clIn !== "0,0,0,0,0,0" && clIn !== rec.charL) { rec.charL = clIn; dirty = true; }
-  if (lvIn && lvIn !== "1,1,1,1,1,1" && lvIn !== rec.charLv) { rec.charLv = lvIn; dirty = true; }
+  if (cwIn && cwIn !== DEF_CSV_0 && cwIn !== rec.charW) { rec.charW = cwIn; dirty = true; }
+  if (clIn && clIn !== DEF_CSV_0 && clIn !== rec.charL) { rec.charL = clIn; dirty = true; }
+  if (lvIn && lvIn !== DEF_CSV_1 && lvIn !== rec.charLv) { rec.charLv = lvIn; dirty = true; }
   if (dirty) { rec.updatedAt = nowSec; saveDbSoon(); }
   return rec;
 }
@@ -198,14 +218,14 @@ function getLeaderboardPayload() {
       wins: int(r.wins, 0, 999999, 0),
       losses: int(r.losses, 0, 999999, 0),
       peakElo: int(r.peakElo, ELO_MIN, ELO_MAX, ELO_START),
-      mainChar: int(r.mainChar, 0, 5, 0),
+      mainChar: int(r.mainChar, 0, ROSTER_SLOTS - 1, 0),
       lastDelta: Number.isFinite(r.lastDelta) ? Math.round(r.lastDelta) : 0,
       recent: Array.isArray(r.recent) ? r.recent.slice(-5).map(x => (x ? 1 : 0)) : [],
       inactive: (nowSec - (r.updatedAt || nowSec)) > INACTIVE_SEC,
       online: onlinePids.has(r.playerId),
-      charW: r.charW || "0,0,0,0,0,0",
-      charL: r.charL || "0,0,0,0,0,0",
-      charLv: r.charLv || "1,1,1,1,1,1",
+      charW: safeCsv6(r.charW, DEF_CSV_0),
+      charL: safeCsv6(r.charL, DEF_CSV_0),
+      charLv: safeCsv6(r.charLv, DEF_CSV_1),
       tourneyWins: int(r.tourneyWins || 0, 0, 99999, 0)
     };
   });
@@ -257,6 +277,105 @@ function settleVerifiedMatch(matchId, r1, r2, rulesHash) {
   ];
 }
 
+function recordVerifiedMetaMatch(matchId, r1, r2) {
+  if (!matchId || !r1 || !r2) return false;
+  if (!r1.pid || !r2.pid || r1.pid === r2.pid) return false;
+  if (r1.won === r2.won) return false;
+  if (r1.forfeited || r2.forfeited) return false;
+  const dur = Math.min(Number(r1.durationSec) || 0, Number(r2.durationSec) || 0);
+  const rds = Math.min(Number(r1.roundsPlayed) || 0, Number(r2.roundsPlayed) || 0);
+  if (dur < 15 || rds < 1) return false;
+  if (ladderDb.metaMatches[matchId]) return false;
+
+  const c1 = int(r1.mainChar, 0, COMP_HEROES - 1, -1);
+  const c2 = int(r2.mainChar, 0, COMP_HEROES - 1, -1);
+  if (c1 < 0 || c2 < 0) return false;
+
+  // Daily anti-boost pair cap (UTC YYYY-MM-DD)
+  const dayKey = new Date().toISOString().slice(0, 10);
+  const pairId = r1.pid < r2.pid ? `${r1.pid}|${r2.pid}` : `${r2.pid}|${r1.pid}`;
+  if (!ladderDb.metaDaily[dayKey]) ladderDb.metaDaily = { [dayKey]: {} };
+  const dailyCnt = ladderDb.metaDaily[dayKey][pairId] || 0;
+  if (dailyCnt >= META_DAILY_PAIR_CAP) return false;
+  ladderDb.metaDaily[dayKey][pairId] = dailyCnt + 1;
+
+  if (!ladderDb.heroMeta[String(c1)]) ladderDb.heroMeta[String(c1)] = { w: 0, l: 0, picks: 0 };
+  if (!ladderDb.heroMeta[String(c2)]) ladderDb.heroMeta[String(c2)] = { w: 0, l: 0, picks: 0 };
+  ladderDb.heroMeta[String(c1)].picks += 1;
+  ladderDb.heroMeta[String(c2)].picks += 1;
+
+  // Exclude mirror matches from win-rate / matchup matrix so win-rate isn't distorted toward 50%
+  if (c1 !== c2) {
+    if (r1.won) {
+      ladderDb.heroMeta[String(c1)].w += 1;
+      ladderDb.heroMeta[String(c2)].l += 1;
+    } else {
+      ladderDb.heroMeta[String(c2)].w += 1;
+      ladderDb.heroMeta[String(c1)].l += 1;
+    }
+    const k12 = `${c1}_${c2}`;
+    const k21 = `${c2}_${c1}`;
+    if (!ladderDb.matchups[k12]) ladderDb.matchups[k12] = { w: 0, l: 0 };
+    if (!ladderDb.matchups[k21]) ladderDb.matchups[k21] = { w: 0, l: 0 };
+    if (r1.won) {
+      ladderDb.matchups[k12].w += 1;
+      ladderDb.matchups[k21].l += 1;
+    } else {
+      ladderDb.matchups[k12].l += 1;
+      ladderDb.matchups[k21].w += 1;
+    }
+  }
+  ladderDb.metaMatches[matchId] = { ts: Math.floor(Date.now() / 1000), c1, c2, w: r1.won ? 1 : 2 };
+  saveDbSoon();
+  return true;
+}
+
+function getMetaStatsPayload() {
+  const heroes = [];
+  let totalValidMatches = 0;
+  for (let i = 0; i < COMP_HEROES; i++) {
+    const rec = ladderDb.heroMeta[String(i)] || { w: 0, l: 0, picks: 0 };
+    const w = int(rec.w, 0, 999999, 0);
+    const l = int(rec.l, 0, 999999, 0);
+    const picks = int(rec.picks, 0, 999999, w + l);
+    const games = w + l;
+    totalValidMatches += games;
+    const rawWr = games > 0 ? w / games : 0.5;
+    const smoothWr = (w + 5) / (games + 10);
+    let tier = "B";
+    if (smoothWr >= 0.54) tier = "S";
+    else if (smoothWr >= 0.505) tier = "A";
+    else if (smoothWr >= 0.465) tier = "B";
+    else tier = "C";
+    heroes.push({
+      charIdx: i,
+      wins: w,
+      losses: l,
+      picks,
+      games,
+      rawWr: Number((rawWr * 100).toFixed(1)),
+      smoothWr: Number((smoothWr * 100).toFixed(1)),
+      tier
+    });
+  }
+  const matchups = [];
+  for (let a = 0; a < COMP_HEROES; a++) {
+    for (let b = 0; b < COMP_HEROES; b++) {
+      const m = ladderDb.matchups[`${a}_${b}`];
+      const w = m ? int(m.w, 0, 999999, 0) : 0;
+      const l = m ? int(m.l, 0, 999999, 0) : 0;
+      if (w + l > 0) matchups.push({ c1: a, c2: b, w, l });
+    }
+  }
+  return {
+    type: "meta_stats_res",
+    totalMatches: Math.floor(totalValidMatches / 2),
+    updatedAt: Math.floor(Date.now() / 1000),
+    heroes,
+    matchups
+  };
+}
+
 // ---------- Transport Helpers ----------
 const send = (ws, v) => {
   if (ws.readyState === 1 && ws.bufferedAmount < 262144) {
@@ -271,6 +390,7 @@ const broadcast = (v, except = "") => {
 
 const peerPayload = p => ({
   id: p.id,
+  pid: p.pid || "",
   nickname: p.displayNickname || p.nickname,
   charIdx: p.charIdx,
   skinIdx: p.skinIdx,
@@ -359,7 +479,7 @@ function buildTourneyBracket() {
   if (activeTournament.fillAI && fmt !== "roundrobin") {
     let aiIdx = 1;
     while (list.length < targetN) {
-      list.push({ id: `ai_${aiIdx}`, pid: "", nickname: `초원 AI #${aiIdx}`, charIdx: (aiIdx - 1) % 6, isAI: true });
+      list.push({ id: `ai_${aiIdx}`, pid: "", ip: "", nickname: `초원 AI #${aiIdx}`, charIdx: (aiIdx - 1) % COMP_HEROES, isAI: true });
       aiIdx++;
     }
   }
@@ -455,7 +575,8 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({
       status: "ok",
-      protocol: "MA200",
+      protocol: "MA201",
+      version: "2.01",
       onlinePlayers: players.size,
       totalRegistered: Object.keys(ladderDb.players).length,
       publicRooms: rooms().length
@@ -470,19 +591,23 @@ const wss = new WebSocketServer({ server, maxPayload: 8192, perMessageDeflate: f
 
 wss.on("connection", (ws, req) => {
   const ip = req.socket.remoteAddress || "unknown";
-  const limit = Number(process.env.MAX_PER_IP) || 200;
-  if ((ips.get(ip) || 0) >= limit) { ws.close(1013); return; }
+  const limit = MAX_PER_IP_DEFAULT;
+  if ((ips.get(ip) || 0) >= limit) {
+    send(ws, { type: "error", code: "DUPLICATE_SESSION", reason: "같은 IP에서 이미 접속 중입니다. (중복 접속 차단)" });
+    ws.close(1008, "duplicate_ip");
+    return;
+  }
   if (players.size >= MAX_USERS) { send(ws, { type: "error", reason: "LOBBY_FULL" }); ws.close(1013); return; }
 
   const id = crypto.randomUUID();
   const p = {
-    id, ws, pid: "", authElo: null,
+    id, ws, ip, pid: "", authElo: null,
     nickname: "Player", displayNickname: "Player",
     charIdx: 0, skinIdx: 0, x: 0, facing: 1, walking: false, cafe: false,
     status: "menu", spectateHost: false, opponentName: "",
     rating: ELO_START, wins: 0, losses: 0, onlineWins: 0, onlineLosses: 0,
     botWins: 0, botLosses: 0, streak: 0, bestStreak: 0,
-    charW: "0,0,0,0,0,0", charL: "0,0,0,0,0,0", charLv: "1,1,1,1,1,1",
+    charW: DEF_CSV_0, charL: DEF_CSV_0, charLv: DEF_CSV_1,
     cc: "GL", deviceIcon: 0, buildVer: 0,
     code: "", roomName: "", lastState: Date.now(), lastChat: 0, lastInvite: 0,
     alive: true, lastMessage: 0, burst: 0, rateStart: Date.now()
@@ -526,6 +651,14 @@ wss.on("connection", (ws, req) => {
       case "register_profile": {
         const pid = safePid(m.playerId);
         if (!pid) break;
+        // Reject duplicate active session for the same playerId (or same IP when MAX_PER_IP <= 1)
+        for (const other of players.values()) {
+          if (other.id !== id && other.pid === pid) {
+            send(ws, { type: "error", code: "DUPLICATE_SESSION", reason: "같은 계정으로 이미 다른 창이 접속 중입니다. 중복 실행이 차단됩니다." });
+            try { ws.close(1008, "duplicate_pid"); } catch {}
+            return;
+          }
+        }
         p.pid = pid;
         const rec = getOrCreateDbPlayer(pid, m.nickname || p.nickname, m.mainChar, m.charW, m.charL, m.charLv);
         p.authElo = rec.elo;
@@ -552,6 +685,40 @@ wss.on("connection", (ws, req) => {
         send(ws, getLeaderboardPayload());
         break;
 
+      case "meta_stats_req":
+        send(ws, getMetaStatsPayload());
+        break;
+
+      case "online_result": {
+        for (const [mk, mv] of pendingMeta) if (now - mv.ts > 600000) pendingMeta.delete(mk);
+        const pid = p.pid || safePid(m.playerId);
+        const matchId = safePid(m.matchId);
+        const oppId = safePid(m.opponentId);
+        if (!pid || !matchId || !oppId || pid === oppId) break;
+        const rep = {
+          pid, sid: id, won: m.won === true,
+          mainChar: int(m.mainChar, 0, COMP_HEROES - 1, -1),
+          durationSec: Number.isFinite(m.durationSec) ? m.durationSec : 0,
+          roundsPlayed: int(m.roundsPlayed, 0, 20, 0),
+          forfeited: m.forfeited === true
+        };
+        let entry = pendingMeta.get(matchId);
+        if (!entry) {
+          entry = { ts: now, reports: new Map([[pid, rep]]) };
+          pendingMeta.set(matchId, entry);
+        } else {
+          entry.reports.set(pid, rep);
+          if (entry.reports.size >= 2) {
+            const arr = [...entry.reports.values()];
+            pendingMeta.delete(matchId);
+            if (recordVerifiedMetaMatch(matchId, arr[0], arr[1])) {
+              broadcast(getMetaStatsPayload());
+            }
+          }
+        }
+        break;
+      }
+
       case "match_report": {
         for (const [mk, mv] of pendingMatches) if (now - mv.ts > 600000) pendingMatches.delete(mk);
         const pid = p.pid || safePid(m.playerId);
@@ -560,7 +727,7 @@ wss.on("connection", (ws, req) => {
         if (!pid || !matchId || !oppId || pid === oppId) break;
         const rep = {
           pid, sid: id, nickname: p.displayNickname || p.nickname,
-          won: m.won === true, mainChar: int(m.mainChar, 0, 5, 0),
+          won: m.won === true, mainChar: int(m.mainChar, 0, ROSTER_SLOTS - 1, 0),
           rulesHash: safeText(m.rulesHash, 40)
         };
         let entry = pendingMatches.get(matchId);
@@ -599,7 +766,7 @@ wss.on("connection", (ws, req) => {
         p.nickname = safeNick(m.nickname, 16);
         p.displayNickname = p.pid ? disambiguateNick(p.pid, p.nickname) : p.nickname;
         p.cafe = m.cafe === true;
-        p.charIdx = int(m.charIdx, 0, 5, 0);
+        p.charIdx = int(m.charIdx, 0, COMP_HEROES - 1, 0);
         p.skinIdx = int(m.skinIdx, 0, 7, 0);
         p.x = Number.isFinite(m.x) ? Math.max(-39.5, Math.min(39.5, m.x)) : 0;
         p.facing = m.facing === -1 ? -1 : 1;
@@ -726,8 +893,9 @@ wss.on("connection", (ws, req) => {
       case "duel_invite": {
         const q = players.get(m.target);
         const c = code(m.code);
-        if (!q || q === p || ["match", "spectating", "waiting"].includes(q.status) || !c || now - p.lastInvite < 2500) {
-          send(ws, { type: "error", reason: "상대가 대전 불가 상태이거나 잠시 후 다시 시도해주세요." });
+        const sameIdentity = q && (q === p || (p.pid && q.pid && q.pid === p.pid) || (MAX_PER_IP_DEFAULT <= 1 && q.ip === p.ip));
+        if (!q || sameIdentity || ["match", "spectating", "waiting"].includes(q.status) || !c || now - p.lastInvite < 2500) {
+          send(ws, { type: "error", reason: sameIdentity ? "자기 자신에게는 대전 신청을 보낼 수 없습니다." : "상대가 대전 불가 상태이거나 잠시 후 다시 시도해주세요." });
           return;
         }
         p.lastInvite = now;
@@ -770,7 +938,7 @@ wss.on("connection", (ws, req) => {
             roundsToWin: int(m.roundsToWin, 1, 5, 2),
             fillAI: m.fillAI !== false,
             hostId: id,
-            players: [{ id, pid: p.pid, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false }],
+            players: [{ id, pid: p.pid, ip: p.ip, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false }],
             matches: [],
             championName: ""
           };
@@ -781,9 +949,18 @@ wss.on("connection", (ws, req) => {
 
       case "tourney_join": {
         if (activeTournament.state === "lobby") {
-          const maxP = activeTournament.format === "elim8" ? 8 : 6;
-          if (activeTournament.players.length < maxP && !activeTournament.players.some(x => x.id === id)) {
-            activeTournament.players.push({ id, pid: p.pid, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false });
+          const maxP = activeTournament.format === "elim8" ? 8 : (activeTournament.format === "roundrobin" ? 10 : 4);
+          const already = activeTournament.players.some(x =>
+            x.id === id ||
+            (p.pid && x.pid && x.pid === p.pid) ||
+            (MAX_PER_IP_DEFAULT <= 1 && x.ip && x.ip === p.ip)
+          );
+          if (already) {
+            send(ws, { type: "error", reason: "이미 토너먼트에 참가 신청했습니다." });
+            break;
+          }
+          if (activeTournament.players.length < maxP) {
+            activeTournament.players.push({ id, pid: p.pid, ip: p.ip, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false });
             broadcast(tourneyPayload());
           }
         }
@@ -794,6 +971,7 @@ wss.on("connection", (ws, req) => {
         if (activeTournament.state === "lobby") {
           activeTournament.players = activeTournament.players.filter(x => x.id !== id);
           if (activeTournament.players.length === 0) activeTournament.state = "idle";
+          else if (activeTournament.hostId === id) activeTournament.hostId = activeTournament.players[0].id;
           broadcast(tourneyPayload());
         }
         break;
@@ -812,6 +990,13 @@ wss.on("connection", (ws, req) => {
         const winIdx = int(m.winnerIdx, -1, 16, -1);
         if (activeTournament.state === "running" && midx >= 0 && midx < activeTournament.matches.length) {
           const row = activeTournament.matches[midx];
+          const p1Obj = activeTournament.players[row.p1Idx];
+          const p2Obj = activeTournament.players[row.p2Idx];
+          const authorized = activeTournament.hostId === id || (p1Obj && p1Obj.id === id) || (p2Obj && p2Obj.id === id);
+          if (!authorized) {
+            send(ws, { type: "error", reason: "해당 경기 결과 보고 권한이 없습니다." });
+            break;
+          }
           if (row.status !== "done" && (winIdx === row.p1Idx || winIdx === row.p2Idx)) {
             row.winnerIdx = winIdx;
             row.status = "done";
@@ -838,6 +1023,15 @@ wss.on("connection", (ws, req) => {
     leaveWatch(id);
     endWatch(id);
     for (const k of pending.keys()) if (k.split("|").includes(id)) pending.delete(k);
+    if (activeTournament.state === "lobby") {
+      const beforeLen = activeTournament.players.length;
+      activeTournament.players = activeTournament.players.filter(x => x.id !== id);
+      if (activeTournament.players.length !== beforeLen) {
+        if (activeTournament.players.length === 0) activeTournament.state = "idle";
+        else if (activeTournament.hostId === id) activeTournament.hostId = activeTournament.players[0].id;
+        broadcast(tourneyPayload());
+      }
+    }
     if ((ips.get(ip) || 0) <= 1) ips.delete(ip);
     else ips.set(ip, ips.get(ip) - 1);
     broadcast({ type: "presence_count", onlineCount: players.size });
