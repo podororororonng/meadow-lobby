@@ -11,14 +11,33 @@ const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_USERS = 200;
-const LATEST_BUILD_VER = Number(process.env.LATEST_BUILD_VER || 205);
-const MIN_BUILD_VER = Number(process.env.MIN_BUILD_VER || 205);
+const LATEST_BUILD_VER = Number(process.env.LATEST_BUILD_VER || 206);
+const MIN_BUILD_VER = Number(process.env.MIN_BUILD_VER || 206);
 const MAX_CHAT_HISTORY = 300;
 const SINGLE_REPORT_FALLBACK_MS = 6000;
 const formatBuildVer = v => (Number.isFinite(v) && v > 0 ? `v${Math.floor(v / 100)}.${String(v % 100).padStart(2, "0")}` : "v0.00");
 const ELO_START = 1500;
 const ELO_MIN = 100;
 const ELO_MAX = 3500;
+const ELO_SILVER = 1100;
+const ELO_GOLD = 1300;
+const ELO_PLATINUM = 1500;
+const ELO_DIAMOND = 1700;
+const ELO_MASTER = 1900;
+const ELO_GRANDMASTER = 2100;
+let unifiedServerSeq = Date.now() * 1000;
+const nextServerSeq = () => ++unifiedServerSeq;
+function getAuthoritativeTierName(elo) {
+  const p = Math.round(Number(elo) || ELO_START);
+  if (p >= ELO_GRANDMASTER) return "Grandmaster";
+  if (p >= ELO_MASTER) return "Master";
+  if (p >= ELO_DIAMOND) return "Diamond";
+  if (p >= ELO_PLATINUM) return "Platinum";
+  if (p >= ELO_GOLD) return "Gold";
+  if (p >= ELO_SILVER) return "Silver";
+  return "Bronze";
+}
+
 const PLACEMENT_SETS = 10;
 const K_PLACEMENT = 48;
 const K_NORMAL = 32;
@@ -183,6 +202,14 @@ const safeCsv6 = (v, def = DEF_CSV_0) => {
   return out.join(",");
 };
 
+const mergeMaxCsv = (existing, incoming, def = DEF_CSV_0) => {
+  const a = safeCsv6(existing, def).split(",").map(x => Number.parseInt(x, 10) || 0);
+  const b = safeCsv6(incoming, def).split(",").map(x => Number.parseInt(x, 10) || 0);
+  const out = [];
+  for (let i = 0; i < ROSTER_SLOTS; i++) out.push(String(Math.max(a[i] || 0, b[i] || 0)));
+  return out.join(",");
+};
+
 const safeCc = v => {
   if (typeof v !== "string") return "GL";
   const letters = v.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2);
@@ -284,9 +311,9 @@ function getOrCreateDbPlayer(pid, nickname, mainChar, charW, charL, charLv) {
     const mc = int(mainChar, 0, ROSTER_SLOTS - 1, rec.mainChar || 0);
     if (mc !== rec.mainChar) { rec.mainChar = mc; dirty = true; }
   }
-  if (cwIn && cwIn !== DEF_CSV_0 && cwIn !== rec.charW) { rec.charW = cwIn; dirty = true; }
-  if (clIn && clIn !== DEF_CSV_0 && clIn !== rec.charL) { rec.charL = clIn; dirty = true; }
-  if (lvIn && lvIn !== DEF_CSV_1 && lvIn !== rec.charLv) { rec.charLv = lvIn; dirty = true; }
+  if (cwIn) { const mW = mergeMaxCsv(rec.charW, cwIn, DEF_CSV_0); if (mW !== rec.charW) { rec.charW = mW; dirty = true; } }
+  if (clIn) { const mL = mergeMaxCsv(rec.charL, clIn, DEF_CSV_0); if (mL !== rec.charL) { rec.charL = mL; dirty = true; } }
+  if (lvIn) { const mLv = mergeMaxCsv(rec.charLv, lvIn, DEF_CSV_1); if (mLv !== rec.charLv) { rec.charLv = mLv; dirty = true; } }
   if (dirty) { rec.updatedAt = nowSec; saveDbSoon(); }
   return rec;
 }
@@ -316,6 +343,7 @@ function getLeaderboardPayload() {
       playerId: r.playerId,
       nickname: dispNick,
       elo: int(r.elo, ELO_MIN, ELO_MAX, ELO_START),
+      tierName: getAuthoritativeTierName(r.elo),
       rankedSets: int(r.rankedSets, 0, 999999, 0),
       wins: int(r.wins, 0, 999999, 0),
       losses: int(r.losses, 0, 999999, 0),
@@ -331,7 +359,7 @@ function getLeaderboardPayload() {
       tourneyWins: int(r.tourneyWins || 0, 0, 99999, 0)
     };
   });
-  return { type: "leaderboard", totalRegistered: entries.length, onlineCount: players.size, entries };
+  return { type: "leaderboard", seq: nextServerSeq(), totalRegistered: entries.length, onlineCount: players.size, entries };
 }
 
 function settleVerifiedMatch(matchId, r1, r2, rulesHash) {
@@ -378,8 +406,8 @@ function settleVerifiedMatch(matchId, r1, r2, rulesHash) {
   saveDbSoon();
 
   return [
-    [p1.playerId, { type: "elo_update", playerId: p1.playerId, elo: p1.elo, rankedSets: p1.rankedSets, wins: p1.wins, losses: p1.losses, peakElo: p1.peakElo, lastDelta: ad1, recent: p1.recent, tourneyWins: p1.tourneyWins || 0 }],
-    [p2.playerId, { type: "elo_update", playerId: p2.playerId, elo: p2.elo, rankedSets: p2.rankedSets, wins: p2.wins, losses: p2.losses, peakElo: p2.peakElo, lastDelta: ad2, recent: p2.recent, tourneyWins: p2.tourneyWins || 0 }]
+    [p1.playerId, { type: "elo_update", seq: nextServerSeq(), tierName: getAuthoritativeTierName(p1.elo), playerId: p1.playerId, elo: p1.elo, rankedSets: p1.rankedSets, wins: p1.wins, losses: p1.losses, peakElo: p1.peakElo, lastDelta: ad1, recent: p1.recent, tourneyWins: p1.tourneyWins || 0 }],
+    [p2.playerId, { type: "elo_update", seq: nextServerSeq(), tierName: getAuthoritativeTierName(p2.elo), playerId: p2.playerId, elo: p2.elo, rankedSets: p2.rankedSets, wins: p2.wins, losses: p2.losses, peakElo: p2.peakElo, lastDelta: ad2, recent: p2.recent, tourneyWins: p2.tourneyWins || 0 }]
   ];
 }
 
@@ -474,6 +502,7 @@ function getMetaStatsPayload() {
   }
   return {
     type: "meta_stats_res",
+    seq: nextServerSeq(),
     totalMatches: Math.floor(totalValidMatches / 2),
     updatedAt: Math.floor(Date.now() / 1000),
     heroes,
@@ -801,6 +830,8 @@ wss.on("connection", (ws, req) => {
         const tourneyChanged = syncTourneyPlayerNickname(id, pid, p.displayNickname);
         send(ws, {
           type: "profile_sync",
+          seq: nextServerSeq(),
+          tierName: getAuthoritativeTierName(rec.elo),
           playerId: rec.playerId,
           elo: rec.elo,
           rankedSets: rec.rankedSets,
@@ -855,6 +886,7 @@ wss.on("connection", (ws, req) => {
         break;
 
       case "online_result": {
+        if (m.isAiMatch === true || m.mode === "ai" || m.mode === "rl" || m.mode === "training") break;
         for (const [mk, mv] of pendingMeta) if (now - mv.ts > 600000) pendingMeta.delete(mk);
         const rawPid = p.pid || safePid(m.playerId);
         const pid = findDbPlayerKey(rawPid) || rawPid;
@@ -899,6 +931,7 @@ wss.on("connection", (ws, req) => {
       }
 
       case "match_report": {
+        if (m.isAiMatch === true || m.mode === "ai" || m.mode === "rl" || m.mode === "training") break;
         for (const [mk, mv] of pendingMatches) if (now - mv.ts > 600000) pendingMatches.delete(mk);
         const rawPid = p.pid || safePid(m.playerId);
         const pid = findDbPlayerKey(rawPid) || rawPid;
