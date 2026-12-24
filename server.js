@@ -11,8 +11,10 @@ const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_USERS = 200;
-const LATEST_BUILD_VER = Number(process.env.LATEST_BUILD_VER || 204);
-const MIN_BUILD_VER = Number(process.env.MIN_BUILD_VER || 204);
+const LATEST_BUILD_VER = Number(process.env.LATEST_BUILD_VER || 205);
+const MIN_BUILD_VER = Number(process.env.MIN_BUILD_VER || 205);
+const MAX_CHAT_HISTORY = 300;
+const SINGLE_REPORT_FALLBACK_MS = 6000;
 const formatBuildVer = v => (Number.isFinite(v) && v > 0 ? `v${Math.floor(v / 100)}.${String(v % 100).padStart(2, "0")}` : "v0.00");
 const ELO_START = 1500;
 const ELO_MIN = 100;
@@ -48,7 +50,7 @@ function createEmptyHeroMeta() {
 }
 
 // Persistent all-time player database (JSON, atomic save + .bak fallback, NEVER wipes existing records)
-let ladderDb = { players: {}, matches: {}, heroMeta: createEmptyHeroMeta(), matchups: {}, metaMatches: {}, metaDaily: {} };
+let ladderDb = { players: {}, matches: {}, heroMeta: createEmptyHeroMeta(), matchups: {}, metaMatches: {}, metaDaily: {}, chatHistory: [] };
 for (const candidate of [DB_FILE, DB_BACKUP_FILE]) {
   try {
     if (!fs.existsSync(candidate)) continue;
@@ -63,7 +65,8 @@ for (const candidate of [DB_FILE, DB_BACKUP_FILE]) {
       ladderDb.matchups = parsed.matchups && typeof parsed.matchups === "object" ? parsed.matchups : {};
       ladderDb.metaMatches = parsed.metaMatches && typeof parsed.metaMatches === "object" ? parsed.metaMatches : {};
       ladderDb.metaDaily = parsed.metaDaily && typeof parsed.metaDaily === "object" ? parsed.metaDaily : {};
-      console.log(`[DB] Loaded ${Object.keys(ladderDb.players).length} players from ${candidate}`);
+      ladderDb.chatHistory = Array.isArray(parsed.chatHistory) ? parsed.chatHistory.slice(-MAX_CHAT_HISTORY) : [];
+      console.log(`[DB] Loaded ${Object.keys(ladderDb.players).length} players & ${ladderDb.chatHistory.length} chats from ${candidate}`);
       break;
     }
   } catch (e) {
@@ -98,10 +101,59 @@ const safeText = (v, n = 120) => {
     .slice(0, n);
 };
 
-const safeNick = (v, n = 16) => {
-  const cleaned = safeText(v, n).replace(/[^\w\u3131-\u318E\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF \-]/g, "").trim();
+const RESERVED_NICKS = new Set([
+  "system", "admin", "administrator", "gm", "moderator", "mod", "dev", "developer",
+  "bot", "server", "host", "guest", "null", "undefined", "unknown",
+  "운영자", "관리자", "시스템", "어드민", "개발자", "공지"
+]);
+
+const safeNick = (v, n = 14) => {
+  const cleaned = safeText(v, n)
+    .replace(/[^\w\u3131-\u318E\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF \-]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   return cleaned.slice(0, n) || "Player";
 };
+
+function validateNicknameStrict(pid, rawNick) {
+  const cleaned = safeText(rawNick, 14)
+    .replace(/[^\w\u3131-\u318E\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF \-]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 2) return { ok: false, reason: "닉네임은 최소 2글자 이상이어야 합니다." };
+  if (cleaned.length > 14) return { ok: false, reason: "닉네임은 최대 14글자까지 가능합니다." };
+  if (/^[\u3131-\u318E\s\-]+$/.test(cleaned)) return { ok: false, reason: "자음/모음만으로 구성된 닉네임은 사용할 수 없습니다." };
+  const low = cleaned.toLowerCase();
+  if (RESERVED_NICKS.has(low) || low.startsWith("admin") || low.startsWith("system") || low.startsWith("운영자") || low.startsWith("관리자"))
+    return { ok: false, reason: "예약된 닉네임은 사용할 수 없습니다." };
+  const pidLow = pid ? pid.toLowerCase() : "";
+  for (const [opid, rec] of Object.entries(ladderDb.players)) {
+    if (opid.toLowerCase() !== pidLow && safeNick(rec.nickname, 14).toLowerCase() === low)
+      return { ok: false, reason: `'${cleaned}' 닉네임은 이미 다른 유저가 사용 중입니다.` };
+  }
+  for (const s of players.values()) {
+    if (s.pid && s.pid.toLowerCase() !== pidLow && safeNick(s.nickname, 14).toLowerCase() === low)
+      return { ok: false, reason: `'${cleaned}' 닉네임은 이미 다른 유저가 사용 중입니다.` };
+  }
+  return { ok: true, nickname: cleaned };
+}
+
+let chatMsgSeq = Date.now();
+function recordLobbyChatHistory(pkt) {
+  if (!pkt || !pkt.text) return;
+  ladderDb.chatHistory.push({
+    msgId: pkt.msgId || `${++chatMsgSeq}`,
+    id: pkt.id || "",
+    nickname: pkt.nickname || "Player",
+    text: pkt.text,
+    status: pkt.status || "cafe",
+    scope: pkt.scope || "lobby",
+    ts: pkt.ts || Math.floor(Date.now() / 1000)
+  });
+  if (ladderDb.chatHistory.length > MAX_CHAT_HISTORY)
+    ladderDb.chatHistory = ladderDb.chatHistory.slice(-MAX_CHAT_HISTORY);
+  saveDbSoon();
+}
 
 const safePid = v => {
   if (typeof v !== "string") return "";
@@ -244,9 +296,9 @@ function getLeaderboardPayload() {
   const onlinePids = new Set();
   for (const s of players.values()) if (s.pid) onlinePids.add(s.pid);
 
+  // [v2.05] 접속 중·비접속 구분 없이 등록된 모든 플레이어 전원 랭킹 등재
   const all = Object.values(ladderDb.players)
-    .sort((a, b) => (b.elo - a.elo) || (b.wins - a.wins) || ((b.tourneyWins || 0) - (a.tourneyWins || 0)))
-    .slice(0, 200);
+    .sort((a, b) => (b.elo - a.elo) || (b.wins - a.wins) || ((b.tourneyWins || 0) - (a.tourneyWins || 0)) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
 
   const nickCounts = new Map();
   for (const r of all) {
@@ -279,7 +331,7 @@ function getLeaderboardPayload() {
       tourneyWins: int(r.tourneyWins || 0, 0, 99999, 0)
     };
   });
-  return { type: "leaderboard", entries };
+  return { type: "leaderboard", totalRegistered: entries.length, onlineCount: players.size, entries };
 }
 
 function settleVerifiedMatch(matchId, r1, r2, rulesHash) {
@@ -335,10 +387,9 @@ function recordVerifiedMetaMatch(matchId, r1, r2) {
   if (!matchId || !r1 || !r2) return false;
   if (!r1.pid || !r2.pid || r1.pid === r2.pid) return false;
   if (r1.won === r2.won) return false;
-  if (r1.forfeited || r2.forfeited) return false;
-  const dur = Math.min(Number(r1.durationSec) || 0, Number(r2.durationSec) || 0);
-  const rds = Math.min(Number(r1.roundsPlayed) || 0, Number(r2.roundsPlayed) || 0);
-  if (dur < 5 || rds < 1) return false;
+  const dur = Math.max(Number(r1.durationSec) || 0, Number(r2.durationSec) || 0);
+  const rds = Math.max(Number(r1.roundsPlayed) || 0, Number(r2.roundsPlayed) || 0);
+  if (dur < 2 || rds < 1) return false;
   if (ladderDb.metaMatches[matchId]) return false;
 
   const c1 = int(r1.mainChar, 0, COMP_HEROES - 1, -1);
@@ -693,12 +744,15 @@ wss.on("connection", (ws, req) => {
     id,
     peers: [...players.values()].filter(x => x.id !== id).map(peerPayload),
     rooms: rooms(),
+    chatHistory: ladderDb.chatHistory.slice(-MAX_CHAT_HISTORY),
     protocol: 2,
     onlineCount: players.size,
     latestBuildVer: LATEST_BUILD_VER,
     minBuildVer: MIN_BUILD_VER
   });
   send(ws, tourneyPayload());
+  send(ws, getLeaderboardPayload());
+  send(ws, getMetaStatsPayload());
   broadcast({ type: "presence_count", onlineCount: players.size });
   broadcast({ type: "peer_state", ...peerPayload(p) }, id);
 
@@ -726,12 +780,12 @@ wss.on("connection", (ws, req) => {
         const rawPid = safePid(m.playerId);
         if (!rawPid) break;
         const pid = findDbPlayerKey(rawPid) || rawPid;
-        // Reject duplicate active session for the same playerId (or same IP when MAX_PER_IP <= 1)
-        for (const other of players.values()) {
+        for (const other of [...players.values()]) {
           if (other.id !== id && other.pid && other.pid.toLowerCase() === pid.toLowerCase()) {
-            send(ws, { type: "error", code: "DUPLICATE_SESSION", reason: "같은 계정으로 이미 다른 창이 접속 중입니다. 중복 실행이 차단됩니다." });
-            try { ws.close(1008, "duplicate_pid"); } catch {}
-            return;
+            try { send(other.ws, { type: "error", code: "SESSION_REPLACED", reason: "새 연결이 감지되어 이전 세션을 종료합니다." }); } catch {}
+            try { other.ws.close(4001, "session_replaced"); } catch {}
+            players.delete(other.id);
+            broadcast({ type: "peer_left", id: other.id }, other.id);
           }
         }
         const prevNick = ladderDb.players[pid] ? ladderDb.players[pid].nickname : p.nickname;
@@ -758,10 +812,8 @@ wss.on("connection", (ws, req) => {
           tourneyWins: rec.tourneyWins || 0
         });
         broadcast({ type: "peer_state", ...peerPayload(p) }, id);
-        if (prevNick !== rec.nickname) {
-          broadcast(getLeaderboardPayload());
-          if (p.code) publishRooms();
-        }
+        broadcast(getLeaderboardPayload());
+        if (prevNick !== rec.nickname && p.code) publishRooms();
         if (tourneyChanged) broadcast(tourneyPayload());
         else send(ws, tourneyPayload());
         break;
@@ -769,19 +821,23 @@ wss.on("connection", (ws, req) => {
 
       case "update_nickname": {
         const rawPid = p.pid || safePid(m.playerId);
-        if (!rawPid) break;
+        if (!rawPid) {
+          send(ws, { type: "nickname_result", ok: false, reason: "계정 식별자가 아직 준비되지 않았습니다." });
+          break;
+        }
         const pid = findDbPlayerKey(rawPid) || rawPid;
-        const cleanNick = safeNick(m.nickname, 16);
-        if (!cleanNick) break;
-
+        const check = validateNicknameStrict(pid, m.nickname);
+        if (!check.ok) {
+          send(ws, { type: "nickname_result", ok: false, reason: check.reason, nickname: p.nickname });
+          break;
+        }
         p.pid = pid;
-        // 기존 레코드의 nickname/updatedAt만 부분 갱신 (ELO, 배치전, 승패, 숙련도, 우승 기록 100% 보존)
-        const rec = getOrCreateDbPlayer(pid, cleanNick);
+        const rec = getOrCreateDbPlayer(pid, check.nickname);
         p.authElo = rec.elo;
         p.rating = rec.elo;
         p.nickname = rec.nickname;
         p.displayNickname = disambiguateNick(pid, rec.nickname);
-
+        send(ws, { type: "nickname_result", ok: true, nickname: rec.nickname, displayNickname: p.displayNickname, reason: "닉네임이 변경되었습니다." });
         const tourneyChanged = syncTourneyPlayerNickname(id, pid, p.displayNickname);
         broadcast({ type: "peer_state", ...peerPayload(p) }, id);
         broadcast(getLeaderboardPayload());
@@ -800,28 +856,42 @@ wss.on("connection", (ws, req) => {
 
       case "online_result": {
         for (const [mk, mv] of pendingMeta) if (now - mv.ts > 600000) pendingMeta.delete(mk);
-        const pid = p.pid || safePid(m.playerId);
+        const rawPid = p.pid || safePid(m.playerId);
+        const pid = findDbPlayerKey(rawPid) || rawPid;
         const matchId = safeMatchId(m.matchId);
-        const oppId = safePid(m.opponentId);
-        if (!pid || !matchId || !oppId || pid === oppId) break;
+        const rawOpp = safePid(m.opponentId);
+        const oppId = findDbPlayerKey(rawOpp) || rawOpp;
+        if (!pid || !matchId || !oppId || pid.toLowerCase() === oppId.toLowerCase()) break;
         const rep = {
-          pid, sid: id, won: m.won === true,
+          pid, oppId, sid: id, won: m.won === true,
           mainChar: int(m.mainChar, 0, COMP_HEROES - 1, -1),
-          durationSec: Number.isFinite(m.durationSec) ? m.durationSec : 0,
-          roundsPlayed: int(m.roundsPlayed, 0, 20, 0),
+          oppChar: int(m.oppChar, 0, COMP_HEROES - 1, -1),
+          durationSec: Number.isFinite(m.durationSec) ? m.durationSec : 5,
+          roundsPlayed: int(m.roundsPlayed, 1, 20, 1),
           forfeited: m.forfeited === true
         };
+        let keyToUse = matchId;
         let entry = pendingMeta.get(matchId);
         if (!entry) {
-          entry = { ts: now, reports: new Map([[pid, rep]]) };
-          pendingMeta.set(matchId, entry);
+          for (const [mk, mv] of pendingMeta) {
+            if (now - mv.ts > 30000) continue;
+            const first = [...mv.reports.values()][0];
+            if (first && first.pid.toLowerCase() === oppId.toLowerCase() && first.oppId.toLowerCase() === pid.toLowerCase()) {
+              keyToUse = mk; entry = mv; break;
+            }
+          }
+        }
+        if (!entry) {
+          entry = { ts: now, reports: new Map([[pid.toLowerCase(), rep]]) };
+          pendingMeta.set(keyToUse, entry);
         } else {
-          entry.reports.set(pid, rep);
+          entry.reports.set(pid.toLowerCase(), rep);
           if (entry.reports.size >= 2) {
             const arr = [...entry.reports.values()];
-            pendingMeta.delete(matchId);
-            if (recordVerifiedMetaMatch(matchId, arr[0], arr[1])) {
+            pendingMeta.delete(keyToUse);
+            if (recordVerifiedMetaMatch(keyToUse, arr[0], arr[1])) {
               broadcast(getMetaStatsPayload());
+              broadcast(getLeaderboardPayload());
             }
           }
         }
@@ -830,40 +900,38 @@ wss.on("connection", (ws, req) => {
 
       case "match_report": {
         for (const [mk, mv] of pendingMatches) if (now - mv.ts > 600000) pendingMatches.delete(mk);
-        const pid = p.pid || safePid(m.playerId);
+        const rawPid = p.pid || safePid(m.playerId);
+        const pid = findDbPlayerKey(rawPid) || rawPid;
         const matchId = safeMatchId(m.matchId);
-        const oppId = safePid(m.opponentId);
-        if (!pid || !matchId || !oppId || pid === oppId) break;
+        const rawOpp = safePid(m.opponentId);
+        const oppId = findDbPlayerKey(rawOpp) || rawOpp;
+        if (!pid || !matchId || !oppId || pid.toLowerCase() === oppId.toLowerCase()) break;
         const rep = {
-          pid, sid: id, nickname: p.displayNickname || p.nickname,
+          pid, oppId, sid: id, nickname: p.displayNickname || p.nickname,
           won: m.won === true, mainChar: int(m.mainChar, 0, ROSTER_SLOTS - 1, 0),
+          oppChar: int(m.oppChar, 0, ROSTER_SLOTS - 1, -1),
           rulesHash: safeText(m.rulesHash, 40)
         };
+        let keyToUse = matchId;
         let entry = pendingMatches.get(matchId);
         if (!entry) {
-          entry = { ts: now, reports: new Map([[pid, rep]]) };
-          pendingMatches.set(matchId, entry);
+          for (const [mk, mv] of pendingMatches) {
+            if (now - mv.ts > 30000) continue;
+            const first = [...mv.reports.values()][0];
+            if (first && first.pid.toLowerCase() === oppId.toLowerCase() && first.oppId.toLowerCase() === pid.toLowerCase()) {
+              keyToUse = mk; entry = mv; break;
+            }
+          }
+        }
+        if (!entry) {
+          entry = { ts: now, reports: new Map([[pid.toLowerCase(), rep]]) };
+          pendingMatches.set(keyToUse, entry);
         } else {
-          entry.reports.set(pid, rep);
+          entry.reports.set(pid.toLowerCase(), rep);
           if (entry.reports.size >= 2) {
             const arr = [...entry.reports.values()];
-            pendingMatches.delete(matchId);
-            const settled = settleVerifiedMatch(matchId, arr[0], arr[1], rep.rulesHash);
-            if (settled) {
-              for (const [spid, upd] of settled) {
-                for (const sess of players.values()) {
-                  if (sess.pid && sess.pid.toLowerCase() === spid.toLowerCase()) {
-                    sess.authElo = upd.elo;
-                    sess.rating = upd.elo;
-                    if (Number.isFinite(upd.wins)) sess.onlineWins = Math.max(sess.onlineWins, upd.wins);
-                    if (Number.isFinite(upd.losses)) sess.onlineLosses = Math.max(sess.onlineLosses, upd.losses);
-                    send(sess.ws, upd);
-                    broadcast({ type: "peer_state", ...peerPayload(sess) }, sess.id);
-                  }
-                }
-              }
-              broadcast(getLeaderboardPayload());
-            }
+            pendingMatches.delete(keyToUse);
+            applySettledMatchAndBroadcast(keyToUse, arr[0], arr[1], rep.rulesHash);
           }
         }
         break;
@@ -930,11 +998,13 @@ wss.on("connection", (ws, req) => {
         const isMatchScope = reqScope === "match" || (reqScope === "" && inMatchState);
         const pkt = {
           type: "chat",
+          msgId: `${++chatMsgSeq}`,
           id,
           nickname: p.displayNickname || p.nickname,
           text: message,
           status: p.status,
-          scope: isMatchScope ? "match" : "lobby"
+          scope: isMatchScope ? "match" : "lobby",
+          ts: Math.floor(now / 1000)
         };
         if (isMatchScope) {
           for (const sid of getMatchGroup(id)) {
@@ -942,6 +1012,7 @@ wss.on("connection", (ws, req) => {
             if (target) send(target.ws, pkt);
           }
         } else {
+          recordLobbyChatHistory(pkt);
           for (const sess of players.values()) {
             if (sess.status !== "match" && sess.status !== "coop_training" && sess.status !== "spectating") {
               send(sess.ws, pkt);
@@ -1159,6 +1230,62 @@ wss.on("connection", (ws, req) => {
   ws.on("error", () => { try { ws.terminate(); } catch {} });
 });
 
+function applySettledMatchAndBroadcast(matchId, r1, r2, rulesHash) {
+  const settled = settleVerifiedMatch(matchId, r1, r2, rulesHash);
+  if (!settled) return false;
+  for (const [spid, upd] of settled) {
+    for (const sess of players.values()) {
+      if (sess.pid && sess.pid.toLowerCase() === spid.toLowerCase()) {
+        sess.authElo = upd.elo;
+        sess.rating = upd.elo;
+        if (Number.isFinite(upd.wins)) sess.onlineWins = Math.max(sess.onlineWins, upd.wins);
+        if (Number.isFinite(upd.losses)) sess.onlineLosses = Math.max(sess.onlineLosses, upd.losses);
+        send(sess.ws, upd);
+        broadcast({ type: "peer_state", ...peerPayload(sess) }, sess.id);
+      }
+    }
+  }
+  broadcast(getLeaderboardPayload());
+  return true;
+}
+
+const settleSweeper = setInterval(() => {
+  const now = Date.now();
+  for (const [mk, entry] of [...pendingMatches.entries()]) {
+    if (now - entry.ts < SINGLE_REPORT_FALLBACK_MS) continue;
+    pendingMatches.delete(mk);
+    const reps = [...entry.reports.values()];
+    if (reps.length === 1 && reps[0].oppId) {
+      const r1 = reps[0];
+      const oppKey = findDbPlayerKey(r1.oppId) || r1.oppId;
+      const oppRec = ladderDb.players[oppKey];
+      const r2 = {
+        pid: oppKey, oppId: r1.pid, nickname: oppRec ? oppRec.nickname : "Player",
+        won: !r1.won, mainChar: r1.oppChar >= 0 ? r1.oppChar : (oppRec ? oppRec.mainChar : 0),
+        rulesHash: r1.rulesHash
+      };
+      applySettledMatchAndBroadcast(mk, r1, r2, r1.rulesHash);
+    }
+  }
+  let metaDirty = false;
+  for (const [mk, entry] of [...pendingMeta.entries()]) {
+    if (now - entry.ts < SINGLE_REPORT_FALLBACK_MS) continue;
+    pendingMeta.delete(mk);
+    const reps = [...entry.reports.values()];
+    if (reps.length === 1 && reps[0].oppId && reps[0].oppChar >= 0) {
+      const r1 = reps[0];
+      const oppKey = findDbPlayerKey(r1.oppId) || r1.oppId;
+      const r2 = {
+        pid: oppKey, oppId: r1.pid, won: !r1.won, mainChar: r1.oppChar,
+        durationSec: r1.durationSec, roundsPlayed: r1.roundsPlayed, forfeited: false
+      };
+      if (recordVerifiedMetaMatch(mk, r1, r2)) metaDirty = true;
+    }
+  }
+  if (metaDirty) { broadcast(getMetaStatsPayload()); broadcast(getLeaderboardPayload()); }
+}, 2000);
+settleSweeper.unref();
+
 const heartbeat = setInterval(() => {
   const now = Date.now();
   for (const [k, v] of pending) if (v < now) pending.delete(k);
@@ -1166,7 +1293,7 @@ const heartbeat = setInterval(() => {
     if (!p.alive) { try { p.ws.terminate(); } catch {} continue; }
     p.alive = false;
     try { p.ws.ping(); } catch {}
-    if (p.code && now - p.lastState > 8000) { p.code = ""; p.roomName = ""; publishRooms(); }
+    if (p.code && now - p.lastState > 22000) { p.code = ""; p.roomName = ""; publishRooms(); }
   }
 }, 10000);
 heartbeat.unref();
