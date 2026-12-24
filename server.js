@@ -11,6 +11,9 @@ const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_USERS = 200;
+const LATEST_BUILD_VER = Number(process.env.LATEST_BUILD_VER || 204);
+const MIN_BUILD_VER = Number(process.env.MIN_BUILD_VER || 204);
+const formatBuildVer = v => (Number.isFinite(v) && v > 0 ? `v${Math.floor(v / 100)}.${String(v % 100).padStart(2, "0")}` : "v0.00");
 const ELO_START = 1500;
 const ELO_MIN = 100;
 const ELO_MAX = 3500;
@@ -103,6 +106,12 @@ const safeNick = (v, n = 16) => {
 const safePid = v => {
   if (typeof v !== "string") return "";
   const c = v.replace(/[^A-Za-z0-9_\-]/g, "").slice(0, 40);
+  return c.length >= 3 ? c : "";
+};
+
+const safeMatchId = v => {
+  if (typeof v !== "string") return "";
+  const c = v.replace(/[^A-Za-z0-9_\-]/g, "").slice(0, 80);
   return c.length >= 3 ? c : "";
 };
 
@@ -274,7 +283,11 @@ function getLeaderboardPayload() {
 }
 
 function settleVerifiedMatch(matchId, r1, r2, rulesHash) {
-  if (r1.pid === r2.pid || r1.won === r2.won) return null;
+  if (r1.pid === r2.pid) return null;
+  if (r1.won === r2.won) {
+    console.warn(`[MATCH] Result mismatch ignored for ${matchId}: ${r1.pid}(won=${r1.won}) vs ${r2.pid}(won=${r2.won})`);
+    return null;
+  }
   if (ladderDb.matches[matchId]) return null;
 
   const p1 = getOrCreateDbPlayer(r1.pid, r1.nickname, r1.mainChar);
@@ -313,8 +326,8 @@ function settleVerifiedMatch(matchId, r1, r2, rulesHash) {
   saveDbSoon();
 
   return [
-    [p1.playerId, { type: "elo_update", playerId: p1.playerId, elo: p1.elo, rankedSets: p1.rankedSets, peakElo: p1.peakElo, lastDelta: ad1, recent: p1.recent, tourneyWins: p1.tourneyWins || 0 }],
-    [p2.playerId, { type: "elo_update", playerId: p2.playerId, elo: p2.elo, rankedSets: p2.rankedSets, peakElo: p2.peakElo, lastDelta: ad2, recent: p2.recent, tourneyWins: p2.tourneyWins || 0 }]
+    [p1.playerId, { type: "elo_update", playerId: p1.playerId, elo: p1.elo, rankedSets: p1.rankedSets, wins: p1.wins, losses: p1.losses, peakElo: p1.peakElo, lastDelta: ad1, recent: p1.recent, tourneyWins: p1.tourneyWins || 0 }],
+    [p2.playerId, { type: "elo_update", playerId: p2.playerId, elo: p2.elo, rankedSets: p2.rankedSets, wins: p2.wins, losses: p2.losses, peakElo: p2.peakElo, lastDelta: ad2, recent: p2.recent, tourneyWins: p2.tourneyWins || 0 }]
   ];
 }
 
@@ -325,7 +338,7 @@ function recordVerifiedMetaMatch(matchId, r1, r2) {
   if (r1.forfeited || r2.forfeited) return false;
   const dur = Math.min(Number(r1.durationSec) || 0, Number(r2.durationSec) || 0);
   const rds = Math.min(Number(r1.roundsPlayed) || 0, Number(r2.roundsPlayed) || 0);
-  if (dur < 15 || rds < 1) return false;
+  if (dur < 5 || rds < 1) return false;
   if (ladderDb.metaMatches[matchId]) return false;
 
   const c1 = int(r1.mainChar, 0, COMP_HEROES - 1, -1);
@@ -614,14 +627,29 @@ const endWatch = id => {
 
 // ---------- HTTP + WebSocket Server ----------
 const server = http.createServer((req, res) => {
-  if (req.url === "/" || req.url === "/health" || req.url === "/ping") {
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+  const urlPath = (req.url || "").split("?")[0];
+  if (urlPath === "/version") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
     res.end(JSON.stringify({
       status: "ok",
-      protocol: "MA201",
-      version: "2.01",
+      latestBuildVer: LATEST_BUILD_VER,
+      latestVersion: formatBuildVer(LATEST_BUILD_VER),
+      minBuildVer: MIN_BUILD_VER,
+      minVersion: formatBuildVer(MIN_BUILD_VER)
+    }));
+  } else if (urlPath === "/" || urlPath === "/health" || urlPath === "/ping") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
+    res.end(JSON.stringify({
+      status: "ok",
+      protocol: "MA204",
+      version: formatBuildVer(LATEST_BUILD_VER).replace(/^v/, ""),
+      latestBuildVer: LATEST_BUILD_VER,
+      latestVersion: formatBuildVer(LATEST_BUILD_VER),
+      minBuildVer: MIN_BUILD_VER,
+      minVersion: formatBuildVer(MIN_BUILD_VER),
       onlinePlayers: players.size,
       totalRegistered: Object.keys(ladderDb.players).length,
+      totalMatches: Object.keys(ladderDb.matches).length,
       publicRooms: rooms().length
     }));
   } else {
@@ -666,7 +694,9 @@ wss.on("connection", (ws, req) => {
     peers: [...players.values()].filter(x => x.id !== id).map(peerPayload),
     rooms: rooms(),
     protocol: 2,
-    onlineCount: players.size
+    onlineCount: players.size,
+    latestBuildVer: LATEST_BUILD_VER,
+    minBuildVer: MIN_BUILD_VER
   });
   send(ws, tourneyPayload());
   broadcast({ type: "presence_count", onlineCount: players.size });
@@ -720,6 +750,8 @@ wss.on("connection", (ws, req) => {
           playerId: rec.playerId,
           elo: rec.elo,
           rankedSets: rec.rankedSets,
+          wins: rec.wins || 0,
+          losses: rec.losses || 0,
           peakElo: rec.peakElo,
           lastDelta: rec.lastDelta,
           recent: rec.recent || [],
@@ -769,7 +801,7 @@ wss.on("connection", (ws, req) => {
       case "online_result": {
         for (const [mk, mv] of pendingMeta) if (now - mv.ts > 600000) pendingMeta.delete(mk);
         const pid = p.pid || safePid(m.playerId);
-        const matchId = safePid(m.matchId);
+        const matchId = safeMatchId(m.matchId);
         const oppId = safePid(m.opponentId);
         if (!pid || !matchId || !oppId || pid === oppId) break;
         const rep = {
@@ -799,7 +831,7 @@ wss.on("connection", (ws, req) => {
       case "match_report": {
         for (const [mk, mv] of pendingMatches) if (now - mv.ts > 600000) pendingMatches.delete(mk);
         const pid = p.pid || safePid(m.playerId);
-        const matchId = safePid(m.matchId);
+        const matchId = safeMatchId(m.matchId);
         const oppId = safePid(m.opponentId);
         if (!pid || !matchId || !oppId || pid === oppId) break;
         const rep = {
@@ -820,9 +852,11 @@ wss.on("connection", (ws, req) => {
             if (settled) {
               for (const [spid, upd] of settled) {
                 for (const sess of players.values()) {
-                  if (sess.pid === spid) {
+                  if (sess.pid && sess.pid.toLowerCase() === spid.toLowerCase()) {
                     sess.authElo = upd.elo;
                     sess.rating = upd.elo;
+                    if (Number.isFinite(upd.wins)) sess.onlineWins = Math.max(sess.onlineWins, upd.wins);
+                    if (Number.isFinite(upd.losses)) sess.onlineLosses = Math.max(sess.onlineLosses, upd.losses);
                     send(sess.ws, upd);
                     broadcast({ type: "peer_state", ...peerPayload(sess) }, sess.id);
                   }
@@ -1137,4 +1171,4 @@ const heartbeat = setInterval(() => {
 }, 10000);
 heartbeat.unref();
 
-server.listen(PORT, "0.0.0.0", () => console.log("MeadowArena v2.00 global lobby listening on", PORT));
+server.listen(PORT, "0.0.0.0", () => console.log(`MeadowArena ${formatBuildVer(LATEST_BUILD_VER)} global lobby listening on`, PORT));
