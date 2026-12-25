@@ -10,7 +10,7 @@ const path = require("path");
 const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
-const MAX_USERS = 200;
+const MAX_USERS = Number(process.env.MAX_USERS || 50);
 const LATEST_BUILD_VER = Number(process.env.LATEST_BUILD_VER || 210);
 const MIN_BUILD_VER = Number(process.env.MIN_BUILD_VER || 210);
 const MAX_CHAT_HISTORY = 300;
@@ -108,8 +108,70 @@ function saveDbSoon() {
     } catch (e) {
       console.warn("[DB] Save warning:", e.message);
     }
+    pushDbToSupabaseSoon();
   }, 150);
 }
+
+// ---------- [v2.10] Zero-Dependency Supabase Free-Tier Persistent DB Sync (Protects Render Free-Tier Restarts!) ----------
+const SUPABASE_URL = String(process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+const SUPABASE_SERVICE_KEY = String(process.env.SUPABASE_SERVICE_KEY || "").trim();
+const SUPABASE_KV_TABLE = String(process.env.SUPABASE_KV_TABLE || "meadow_kv").trim();
+let _supaTimer = null;
+
+function pushDbToSupabaseSoon() {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY || typeof fetch !== "function") return;
+  if (_supaTimer) return;
+  _supaTimer = setTimeout(async () => {
+    _supaTimer = null;
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_KV_TABLE}?on_conflict=key`, {
+        method: "POST",
+        headers: {
+          "apikey": SUPABASE_SERVICE_KEY,
+          "Authorization": `Bearer ${SUPABASE_SERVICE_KEY}`,
+          "Content-Type": "application/json",
+          "Prefer": "resolution=merge-duplicates,return=minimal"
+        },
+        body: JSON.stringify({ key: "ladder_db", value: ladderDb, updated_at: new Date().toISOString() })
+      });
+      if (!resp.ok) console.warn(`[Supabase] Push HTTP ${resp.status}`);
+    } catch (e) {
+      console.warn("[Supabase] Push warning:", e.message);
+    }
+  }, 3000);
+}
+
+async function restoreDbFromSupabaseIfConfigured() {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY || typeof fetch !== "function") return;
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_KV_TABLE}?key=eq.ladder_db&select=value`, {
+      headers: {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": `Bearer ${SUPABASE_SERVICE_KEY}`
+      }
+    });
+    if (!resp.ok) { console.warn(`[Supabase] Restore HTTP ${resp.status}`); return; }
+    const rows = await resp.json();
+    const remote = Array.isArray(rows) && rows[0] && rows[0].value ? rows[0].value : null;
+    if (!remote || typeof remote !== "object") return;
+    const localCount = Object.keys(ladderDb.players || {}).length;
+    const remoteCount = Object.keys(remote.players || {}).length;
+    if (remoteCount > localCount) {
+      ladderDb.players = Object.assign({}, remote.players || {}, ladderDb.players || {});
+      ladderDb.matches = Object.assign({}, remote.matches || {}, ladderDb.matches || {});
+      if (remote.heroMeta) ladderDb.heroMeta = remote.heroMeta;
+      if (remote.matchups) ladderDb.matchups = remote.matchups;
+      if (remote.metaMatches) ladderDb.metaMatches = Object.assign({}, remote.metaMatches || {}, ladderDb.metaMatches || {});
+      if (Array.isArray(remote.chatHistory) && ladderDb.chatHistory.length === 0)
+        ladderDb.chatHistory = remote.chatHistory.slice(-MAX_CHAT_HISTORY);
+      console.log(`[Supabase] Restored ${Object.keys(ladderDb.players).length} players from cloud backup!`);
+      saveDbSoon();
+    }
+  } catch (e) {
+    console.warn("[Supabase] Restore warning:", e.message);
+  }
+}
+restoreDbFromSupabaseIfConfigured();
 
 // ---------- Sanitizers ----------
 const safeText = (v, n = 120) => {
@@ -846,8 +908,7 @@ function handleAiOtaHttp(req, res, urlPath) {
       };
       try {
         fs.mkdirSync(AI_OTA_DIR, { recursive: true });
-        fs.appendFileSync(AI_TELEMETRY_PATH, JSON.stringify(row) + "
-", "utf8");
+        fs.appendFileSync(AI_TELEMETRY_PATH, JSON.stringify(row) + "\n", "utf8");
         sendJsonHttp(res, 200, { ok: true });
       } catch { sendJsonHttp(res, 500, { ok: false, reason: "io_error" }); }
     });
@@ -897,6 +958,104 @@ function handleAiOtaHttp(req, res, urlPath) {
   return false;
 }
 
+// ---------- [v2.10] Direct Bug Report Endpoint (POST /api/bug-report -> podo9909@gmail.com via Resend + Discord Webhook) ----------
+const BUG_REPORT_FILE = path.join(AI_OTA_DIR, "bug_reports.jsonl");
+const BUG_REPORT_TO_EMAIL = String(process.env.BUG_REPORT_TO_EMAIL || "podo9909@gmail.com").trim();
+const RESEND_API_KEY = String(process.env.RESEND_API_KEY || "").trim();
+const RESEND_FROM_EMAIL = String(process.env.RESEND_FROM_EMAIL || "MeadowArena BugBot <onboarding@resend.dev>").trim();
+const BUG_DISCORD_WEBHOOK = String(process.env.BUG_DISCORD_WEBHOOK || "").trim();
+const bugRateMap = new Map();
+
+function handleBugReportHttp(req, res) {
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type" });
+    res.end();
+    return true;
+  }
+  if (req.method !== "POST") { sendJsonHttp(res, 405, { ok: false, reason: "method_not_allowed" }); return true; }
+
+  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").split(",")[0].trim();
+  const now = Date.now();
+  if (now - (bugRateMap.get(ip) || 0) < 5 * 60 * 1000) {
+    sendJsonHttp(res, 429, { ok: false, reason: "rate_limited_5m" });
+    return true;
+  }
+  if (bugRateMap.size > 4096) bugRateMap.clear();
+  bugRateMap.set(ip, now);
+
+  readJsonBodyHttp(req, 32 * 1024, async (err, b) => {
+    if (err || !b || typeof b !== "object") { sendJsonHttp(res, 400, { ok: false, reason: "invalid_body" }); return; }
+    const desc = safeText(String(b.description || ""), 600);
+    if (desc.length < 4) { sendJsonHttp(res, 400, { ok: false, reason: "description_too_short" }); return; }
+
+    const row = {
+      ts: new Date(now).toISOString(),
+      category: safeText(String(b.category || "Other"), 32),
+      description: desc,
+      buildVersion: Number(b.buildVersion) | 0,
+      displayVersion: safeText(String(b.displayVersion || ""), 16),
+      rulesHash: safeText(String(b.rulesHash || ""), 64),
+      os: safeText(String(b.os || ""), 96),
+      resolution: safeText(String(b.resolution || ""), 64),
+      mode: safeText(String(b.mode || ""), 48),
+      heroes: safeText(String(b.heroes || ""), 64),
+      playerId: safePid(b.playerId || ""),
+      nickname: safeText(String(b.nickname || "Player"), 24),
+      recentLogs: String(b.recentLogs || "").slice(0, 2000)
+    };
+
+    try {
+      fs.mkdirSync(AI_OTA_DIR, { recursive: true });
+      fs.appendFileSync(BUG_REPORT_FILE, JSON.stringify(row) + "\n", "utf8");
+    } catch (e) { console.warn("[BugReport] Local log write error:", e.message); }
+
+    const summaryText = [
+      `[MeadowArena ${row.displayVersion || ("v" + row.buildVersion)}] Bug Report — ${row.category}`,
+      `Player: ${row.nickname} (${row.playerId || "guest"})`,
+      `Mode/Heroes: ${row.mode} | ${row.heroes}`,
+      `OS/Screen: ${row.os} | ${row.resolution}`,
+      `RulesHash: ${row.rulesHash}`,
+      ``,
+      `--- Description ---`,
+      row.description,
+      ``,
+      `--- Recent Error Logs ---`,
+      row.recentLogs || "(none)"
+    ].join("\n");
+
+    let emailSent = false;
+    if (RESEND_API_KEY && typeof fetch === "function") {
+      try {
+        const er = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${RESEND_API_KEY}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            from: RESEND_FROM_EMAIL,
+            to: [BUG_REPORT_TO_EMAIL],
+            subject: `[MeadowArena Bug][${row.category}] ${row.nickname} (${row.displayVersion})`,
+            text: summaryText
+          })
+        });
+        emailSent = er.ok;
+        if (!er.ok) console.warn(`[BugReport] Resend HTTP ${er.status}`);
+      } catch (e) { console.warn("[BugReport] Resend error:", e.message); }
+    }
+
+    if (BUG_DISCORD_WEBHOOK && typeof fetch === "function") {
+      try {
+        await fetch(BUG_DISCORD_WEBHOOK, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: "```\n" + summaryText.slice(0, 1900) + "\n```" })
+        });
+      } catch (e) { console.warn("[BugReport] Discord webhook error:", e.message); }
+    }
+
+    sendJsonHttp(res, 200, { ok: true, emailSent });
+  });
+  return true;
+}
+
 // ---------- Watch Helpers ----------
 const watchCount = id => [...watching.values()].filter(h => h === id).length;
 const notifyWatch = id => { const p = players.get(id); if (p) send(p.ws, { type: "spectate_count", count: watchCount(id) }); };
@@ -914,6 +1073,7 @@ const endWatch = id => {
 // ---------- HTTP + WebSocket Server ----------
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || "").split("?")[0];
+  if (urlPath === "/api/bug-report" && handleBugReportHttp(req, res)) return;
   if (urlPath.startsWith("/api/ai/") && handleAiOtaHttp(req, res, urlPath)) return;
   if (urlPath === "/version") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
@@ -935,6 +1095,7 @@ const server = http.createServer((req, res) => {
       minBuildVer: MIN_BUILD_VER,
       minVersion: formatBuildVer(MIN_BUILD_VER),
       onlinePlayers: players.size,
+      maxUsers: MAX_USERS,
       totalRegistered: Object.keys(ladderDb.players).length,
       totalMatches: Object.keys(ladderDb.matches).length,
       publicRooms: rooms().length,
@@ -957,7 +1118,17 @@ wss.on("connection", (ws, req) => {
     ws.close(1008, "duplicate_ip");
     return;
   }
-  if (players.size >= MAX_USERS) { send(ws, { type: "error", reason: "LOBBY_FULL" }); ws.close(1013); return; }
+  if (players.size >= MAX_USERS) {
+    send(ws, {
+      type: "error",
+      code: "LOBBY_FULL",
+      onlineCount: players.size,
+      maxUsers: MAX_USERS,
+      reason: `온라인 로비가 가득 찼습니다 (${players.size}/${MAX_USERS}). 싱글 모드를 이용하시면 빈자리가 날 때 자동 재접속됩니다.`
+    });
+    ws.close(1013, "lobby_full");
+    return;
+  }
 
   const id = crypto.randomUUID();
   const p = {
@@ -1025,9 +1196,13 @@ wss.on("connection", (ws, req) => {
             broadcast({ type: "peer_left", id: other.id }, other.id);
           }
         }
-        const prevNick = ladderDb.players[pid] ? ladderDb.players[pid].nickname : p.nickname;
+        const existingBefore = ladderDb.players[pid];
+        const prevNick = existingBefore ? existingBefore.nickname : p.nickname;
         p.pid = pid;
-        const rec = getOrCreateDbPlayer(pid, m.nickname || p.nickname, m.mainChar, m.charW, m.charL, m.charLv);
+        // [v2.10 영구 닉네임 잠금] 이미 닉네임이 확정된 유저는 클라이언트 변조로 이름을 바꾸지 못하도록 기존 닉네임 보존!
+        const incomingNick = (existingBefore && existingBefore.nicknameLocked) ? existingBefore.nickname : (m.nickname || p.nickname);
+        const rec = getOrCreateDbPlayer(pid, incomingNick, m.mainChar, m.charW, m.charL, m.charLv);
+        if (m.nicknameLocked === true && !rec.nicknameLocked) { rec.nicknameLocked = true; saveDbSoon(); }
         p.authElo = rec.elo;
         p.rating = rec.elo;
         p.nickname = rec.nickname;
@@ -1065,6 +1240,10 @@ wss.on("connection", (ws, req) => {
           break;
         }
         const pid = findDbPlayerKey(rawPid) || rawPid;
+        if (ladderDb.players[pid] && ladderDb.players[pid].nicknameLocked) {
+          send(ws, { type: "nickname_result", ok: false, nickname: ladderDb.players[pid].nickname, reason: "최초 1회 확정된 닉네임은 변경할 수 없습니다." });
+          break;
+        }
         const check = validateNicknameStrict(pid, m.nickname);
         if (!check.ok) {
           send(ws, { type: "nickname_result", ok: false, reason: check.reason, nickname: p.nickname });
@@ -1072,6 +1251,8 @@ wss.on("connection", (ws, req) => {
         }
         p.pid = pid;
         const rec = getOrCreateDbPlayer(pid, check.nickname);
+        rec.nicknameLocked = true;
+        saveDbSoon();
         p.authElo = rec.elo;
         p.rating = rec.elo;
         p.nickname = rec.nickname;
@@ -1184,7 +1365,8 @@ wss.on("connection", (ws, req) => {
         p.lastState = now;
         const old = p.code + "|" + p.roomName + "|" + p.displayNickname;
 
-        p.nickname = safeNick(m.nickname, 16);
+        const lockedDbRec = p.pid ? ladderDb.players[p.pid] : null;
+        p.nickname = (lockedDbRec && lockedDbRec.nicknameLocked) ? lockedDbRec.nickname : safeNick(m.nickname, 16);
         p.displayNickname = p.pid ? disambiguateNick(p.pid, p.nickname) : p.nickname;
         p.cafe = m.cafe === true;
         p.charIdx = int(m.charIdx, 0, COMP_HEROES - 1, 0);
