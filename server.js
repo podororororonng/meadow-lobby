@@ -38,6 +38,7 @@ function getAuthoritativeTierName(elo) {
   return "Bronze";
 }
 
+const NICK_CHANGE_COOLDOWN_SEC = 7 * 86400; // 주 1회(7일) 닉네임 변경 제한
 const PLACEMENT_SETS = 10;
 const K_PLACEMENT = 48;
 const K_NORMAL = 32;
@@ -1202,7 +1203,7 @@ wss.on("connection", (ws, req) => {
         // [v2.10 영구 닉네임 잠금] 이미 닉네임이 확정된 유저는 클라이언트 변조로 이름을 바꾸지 못하도록 기존 닉네임 보존!
         const incomingNick = (existingBefore && existingBefore.nicknameLocked) ? existingBefore.nickname : (m.nickname || p.nickname);
         const rec = getOrCreateDbPlayer(pid, incomingNick, m.mainChar, m.charW, m.charL, m.charLv);
-        if (m.nicknameLocked === true && !rec.nicknameLocked) { rec.nicknameLocked = true; saveDbSoon(); }
+        if (m.nicknameLocked === true && !rec.nicknameLocked) { rec.nicknameLocked = true; if (!rec.lastNicknameChangeAt) rec.lastNicknameChangeAt = Math.floor(Date.now() / 1000); saveDbSoon(); }
         p.authElo = rec.elo;
         p.rating = rec.elo;
         p.nickname = rec.nickname;
@@ -1240,9 +1241,17 @@ wss.on("connection", (ws, req) => {
           break;
         }
         const pid = findDbPlayerKey(rawPid) || rawPid;
-        if (ladderDb.players[pid] && ladderDb.players[pid].nicknameLocked) {
-          send(ws, { type: "nickname_result", ok: false, nickname: ladderDb.players[pid].nickname, reason: "최초 1회 확정된 닉네임은 변경할 수 없습니다." });
-          break;
+        const nowSecNick = Math.floor(Date.now() / 1000);
+        const existingRec = ladderDb.players[pid];
+        if (existingRec && existingRec.nicknameLocked && existingRec.lastNicknameChangeAt > 0) {
+          const elapsedNick = nowSecNick - existingRec.lastNicknameChangeAt;
+          if (elapsedNick < NICK_CHANGE_COOLDOWN_SEC) {
+            const rem = NICK_CHANGE_COOLDOWN_SEC - Math.max(0, elapsedNick);
+            const rDays = Math.floor(rem / 86400);
+            const rHours = Math.floor((rem % 86400) / 3600);
+            send(ws, { type: "nickname_result", ok: false, nickname: existingRec.nickname, reason: `닉네임은 주 1회(7일마다) 변경할 수 있습니다. (${rDays}일 ${rHours}시간 남음)` });
+            break;
+          }
         }
         const check = validateNicknameStrict(pid, m.nickname);
         if (!check.ok) {
@@ -1252,6 +1261,7 @@ wss.on("connection", (ws, req) => {
         p.pid = pid;
         const rec = getOrCreateDbPlayer(pid, check.nickname);
         rec.nicknameLocked = true;
+        rec.lastNicknameChangeAt = nowSecNick;
         saveDbSoon();
         p.authElo = rec.elo;
         p.rating = rec.elo;
