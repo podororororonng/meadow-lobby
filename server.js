@@ -1,5 +1,5 @@
 "use strict";
-// MeadowArena v2.01 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
+// MeadowArena v2.10 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
 // Zero new dependencies: uses only built-in http, crypto, fs, path + existing ws.
 // Combat gameplay stays on encrypted Unity Relay (no frame forwarding).
 
@@ -11,8 +11,8 @@ const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_USERS = 200;
-const LATEST_BUILD_VER = Number(process.env.LATEST_BUILD_VER || 206);
-const MIN_BUILD_VER = Number(process.env.MIN_BUILD_VER || 206);
+const LATEST_BUILD_VER = Number(process.env.LATEST_BUILD_VER || 210);
+const MIN_BUILD_VER = Number(process.env.MIN_BUILD_VER || 210);
 const MAX_CHAT_HISTORY = 300;
 const SINGLE_REPORT_FALLBACK_MS = 6000;
 const formatBuildVer = v => (Number.isFinite(v) && v > 0 ? `v${Math.floor(v / 100)}.${String(v % 100).padStart(2, "0")}` : "v0.00");
@@ -257,15 +257,18 @@ function findDbPlayerKey(pid) {
 }
 
 function syncTourneyPlayerNickname(sid, pid, displayNick) {
-  if (!activeTournament || !Array.isArray(activeTournament.players)) return false;
+  if (!tournaments || tournaments.size === 0) return false;
   let changed = false;
   const pidLow = pid ? pid.toLowerCase() : "";
-  for (const tp of activeTournament.players) {
-    if (!tp || tp.isAI) continue;
-    if (tp.id === sid || (pidLow && tp.pid && tp.pid.toLowerCase() === pidLow)) {
-      if (tp.nickname !== displayNick) {
-        tp.nickname = displayNick;
-        changed = true;
+  for (const rm of tournaments.values()) {
+    if (!rm || !Array.isArray(rm.players)) continue;
+    for (const tp of rm.players) {
+      if (!tp || tp.isAI) continue;
+      if (tp.id === sid || (pidLow && tp.pid && tp.pid.toLowerCase() === pidLow)) {
+        if (tp.nickname !== displayNick) {
+          tp.nickname = displayNick;
+          changed = true;
+        }
       }
     }
   }
@@ -601,31 +604,75 @@ function getMatchGroup(sid) {
   return grp;
 }
 
-// ---------- Cafe Tournament Coordinator ----------
-let activeTournament = {
-  state: "idle", format: "elim4", roundsToWin: 2, fillAI: true,
-  hostId: "", players: [], matches: [], championName: ""
-};
-const tourneyPayload = () => ({ type: "tourney_state", ...activeTournament });
+// ---------- [v2.10] Multi-Tournament Coordinator (Concurrent Isolated Rooms) ----------
+const AI_BOT_NAMES_V210 = ["루키", "스카우트", "에이스", "에이펙스", "오메가"];
+const HERO_NAMES_V210 = ["포도", "킨드레드", "한카리아스", "스몰더", "마스카나", "글레이시아", "인텔리레온", "워윅", "잭스"];
+const tournaments = new Map();
 
-function buildTourneyBracket() {
-  const list = [...activeTournament.players];
-  const fmt = activeTournament.format;
+const tourneyPayload = () => {
+  const now = Date.now();
+  for (const [tid, rm] of tournaments.entries()) {
+    if (rm.state === "finished" && (now - (rm.finishedAt || now)) > 15 * 60 * 1000) {
+      tournaments.delete(tid);
+    }
+  }
+  const list = [];
+  for (const rm of tournaments.values()) {
+    list.push({
+      type: "tourney_state",
+      tourneyId: rm.tourneyId,
+      title: rm.title,
+      state: rm.state,
+      format: rm.format,
+      roundsToWin: rm.roundsToWin,
+      aiTier: rm.aiTier || 3,
+      fillAI: rm.fillAI,
+      hostId: rm.hostId,
+      hostName: rm.hostName || "",
+      players: rm.players,
+      matches: rm.matches,
+      championName: rm.championName || ""
+    });
+  }
+  return { type: "tourney_list", tournaments: list };
+};
+
+function findTourneyRoom(tourneyId) {
+  const tid = typeof tourneyId === "string" ? tourneyId.trim() : "";
+  if (tid && tournaments.has(tid)) return tournaments.get(tid);
+  const first = tournaments.values().next();
+  return first.done ? null : first.value;
+}
+
+function buildTourneyBracket(rm) {
+  if (!rm) return;
+  const list = [...rm.players];
+  const fmt = rm.format;
   const targetN = fmt === "elim8" ? 8 : 4;
-  if (activeTournament.fillAI && fmt !== "roundrobin") {
+  const tier = Math.max(1, Math.min(5, Number(rm.aiTier) || 3));
+  if (rm.fillAI && fmt !== "roundrobin") {
     let aiIdx = 1;
     while (list.length < targetN) {
-      list.push({ id: `ai_${aiIdx}`, pid: "", ip: "", nickname: `초원 AI #${aiIdx}`, charIdx: (aiIdx - 1) % COMP_HEROES, isAI: true });
+      const ch = (list.length * 2) % COMP_HEROES;
+      list.push({
+        id: `ai_${rm.tourneyId}_${aiIdx}`,
+        pid: "",
+        ip: "",
+        nickname: `${AI_BOT_NAMES_V210[tier - 1]} · ${HERO_NAMES_V210[ch] || ("AI#" + aiIdx)}`,
+        charIdx: ch,
+        isAI: true,
+        aiTier: tier
+      });
       aiIdx++;
     }
   }
-  activeTournament.players = list;
+  rm.players = list;
   const matches = [];
   if (fmt === "roundrobin") {
     let idx = 0;
     for (let a = 0; a < list.length; a++) {
       for (let b = a + 1; b < list.length; b++) {
-        matches.push({ matchIdx: idx, roundName: `리그 ${idx + 1}`, p1Idx: a, p2Idx: b, winnerIdx: -1, status: "ready", relayCode: "" });
+        matches.push({ matchIdx: idx, roundName: `풀리그 ${idx + 1}`, p1Idx: a, p2Idx: b, winnerIdx: -1, status: "ready", relayCode: "" });
         idx++;
       }
     }
@@ -644,39 +691,41 @@ function buildTourneyBracket() {
       });
     }
   }
-  activeTournament.matches = matches;
-  activeTournament.state = matches.length > 0 ? "running" : "idle";
-  activeTournament.championName = "";
+  rm.matches = matches;
+  rm.state = matches.length > 0 ? "running" : "idle";
+  rm.championName = "";
 }
 
-function awardChampion(champ) {
-  activeTournament.championName = champ.nickname;
-  activeTournament.state = "finished";
+function awardChampion(rm, champ) {
+  if (!rm || !champ) return;
+  rm.championName = champ.nickname;
+  rm.state = "finished";
+  rm.finishedAt = Date.now();
   if (champ.pid && !champ.isAI && ladderDb.players[champ.pid]) {
     ladderDb.players[champ.pid].tourneyWins = (ladderDb.players[champ.pid].tourneyWins || 0) + 1;
     saveDbSoon();
   }
 }
 
-function advanceTourneyIfNeeded() {
-  if (activeTournament.state !== "running") return;
-  const matches = activeTournament.matches;
-  const plist = activeTournament.players;
+function advanceTourneyIfNeeded(rm) {
+  if (!rm || rm.state !== "running") return;
+  const matches = rm.matches;
+  const plist = rm.players;
   if (!matches.length || !matches.every(m => m.status === "done")) return;
 
-  if (activeTournament.format === "roundrobin") {
+  if (rm.format === "roundrobin") {
     const wins = new Array(plist.length).fill(0);
-    for (const m of matches) if (m.winnerIdx >= 0) wins[m.winnerIdx]++;
+    for (const m of matches) if (m.winnerIdx >= 0 && m.winnerIdx < wins.length) wins[m.winnerIdx]++;
     let best = 0;
     for (let i = 1; i < wins.length; i++) if (wins[i] > wins[best]) best = i;
-    awardChampion(plist[best]);
+    awardChampion(rm, plist[best]);
     return;
   }
 
-  const lastPrefix = matches[matches.length - 1].roundName.split(" ")[0];
-  const winners = matches.filter(m => m.roundName.startsWith(lastPrefix) && m.winnerIdx >= 0).map(m => m.winnerIdx);
+  const lastPrefix = String(matches[matches.length - 1].roundName || "").split(" ")[0];
+  const winners = matches.filter(m => String(m.roundName || "").startsWith(lastPrefix) && m.winnerIdx >= 0 && m.winnerIdx < plist.length).map(m => m.winnerIdx);
   if (winners.length <= 1) {
-    if (winners.length === 1) awardChampion(plist[winners[0]]);
+    if (winners.length === 1) awardChampion(rm, plist[winners[0]]);
     return;
   }
   const nextR = winners.length === 2 ? "결승" : (winners.length <= 4 ? "4강" : "8강");
@@ -689,6 +738,163 @@ function advanceTourneyIfNeeded() {
       winnerIdx: p2i === -1 ? p1i : -1, status: p2i === -1 ? "done" : "ready", relayCode: ""
     });
   }
+}
+
+// ---------- [v2.10] Pure-HTTP Verified OTA AI Policy & Clean Telemetry Routes (Zero Dependencies!) ----------
+const AI_OTA_DIR = path.resolve(process.env.AI_OTA_DIR || path.join(path.dirname(DB_FILE), "ai_ota"));
+const AI_MANIFEST_PATH = path.join(AI_OTA_DIR, "ai_policy_manifest.json");
+const AI_POLICY_PATH = path.join(AI_OTA_DIR, "meadow_neural_policy.bytes");
+const AI_TELEMETRY_PATH = path.join(AI_OTA_DIR, "ai_telemetry.jsonl");
+const ADMIN_AI_TOKEN = String(process.env.ADMIN_AI_TOKEN || "").trim();
+const MANP_MAGIC_U32 = 0x4D414E50;
+const VALID_AI_HEROES = new Set([
+  "포도", "킨드레드", "한카리아스", "스몰더", "마스카나", "글레이시아", "인텔리레온", "워윅", "잭스",
+  "podo", "kindred", "garchomp", "smolder", "meowscarada", "glaceon", "inteleon", "warwick", "jax"
+]);
+const aiTelemetryRateMap = new Map();
+
+try { fs.mkdirSync(AI_OTA_DIR, { recursive: true }); } catch {}
+
+function sendJsonHttp(res, statusCode, obj) {
+  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
+  res.end(JSON.stringify(obj));
+}
+
+function readJsonBodyHttp(req, maxBytes, cb) {
+  let size = 0;
+  const chunks = [];
+  let aborted = false;
+  req.on("data", chunk => {
+    if (aborted) return;
+    size += chunk.length;
+    if (size > maxBytes) { aborted = true; cb(new Error("payload_too_large"), null); return; }
+    chunks.push(chunk);
+  });
+  req.on("end", () => {
+    if (aborted) return;
+    try { cb(null, JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); }
+    catch (e) { cb(e, null); }
+  });
+  req.on("error", err => { if (!aborted) { aborted = true; cb(err, null); } });
+}
+
+function handleAiOtaHttp(req, res, urlPath) {
+  if (req.method === "GET" && urlPath === "/api/ai/manifest") {
+    if (!fs.existsSync(AI_MANIFEST_PATH) || !fs.existsSync(AI_POLICY_PATH)) {
+      sendJsonHttp(res, 200, { policyVersion: 0, generation: 0, rulesHash: "", sha256: "", downloadUrl: "", notes: "none" });
+      return true;
+    }
+    try {
+      const mf = JSON.parse(fs.readFileSync(AI_MANIFEST_PATH, "utf8"));
+      sendJsonHttp(res, 200, mf);
+    } catch {
+      sendJsonHttp(res, 500, { error: "manifest_corrupt" });
+    }
+    return true;
+  }
+  if (req.method === "GET" && urlPath === "/api/ai/policy.bytes") {
+    if (!fs.existsSync(AI_POLICY_PATH)) { res.writeHead(404); res.end(); return true; }
+    try {
+      const buf = fs.readFileSync(AI_POLICY_PATH);
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": buf.length,
+        "Cache-Control": "public, max-age=300",
+        "Access-Control-Allow-Origin": "*"
+      });
+      res.end(buf);
+    } catch { res.writeHead(500); res.end(); }
+    return true;
+  }
+  if (req.method === "POST" && urlPath === "/api/ai/telemetry") {
+    const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").split(",")[0].trim();
+    const now = Date.now();
+    if (now - (aiTelemetryRateMap.get(ip) || 0) < 30000) {
+      sendJsonHttp(res, 429, { ok: false, reason: "rate_limited" });
+      return true;
+    }
+    if (aiTelemetryRateMap.size > 4096) aiTelemetryRateMap.clear();
+    aiTelemetryRateMap.set(ip, now);
+
+    readJsonBodyHttp(req, 16 * 1024, (err, b) => {
+      if (err || !b || typeof b !== "object") { sendJsonHttp(res, 400, { ok: false, reason: "invalid_body" }); return; }
+      const buildVer = Number(b.buildVersion) | 0;
+      const aiTier = Number(b.aiTier) | 0;
+      const dur = Number(b.durationSec);
+      const decisions = Number(b.decisions) | 0;
+      const rulesHash = String(b.rulesHash || "").slice(0, 64);
+      const aiHero = String(b.aiHero || "").trim();
+      const playerHero = String(b.playerHero || "").trim();
+      if (buildVer < 210 || aiTier < 3 || aiTier > 5 || !Number.isFinite(dur) || dur < 15 || dur > 600 || decisions < 12 || !rulesHash || !VALID_AI_HEROES.has(aiHero) || !VALID_AI_HEROES.has(playerHero)) {
+        sendJsonHttp(res, 400, { ok: false, reason: "sanity_filter_rejected" });
+        return;
+      }
+      const c01 = v => Math.max(0, Math.min(1, Number.isFinite(Number(v)) ? Number(v) : 0));
+      const row = {
+        ts: new Date(now).toISOString(),
+        buildVersion: buildVer, rulesHash, aiTier, aiHero, playerHero,
+        playerWon: !!b.playerWon, draw: !!b.draw,
+        durationSec: Math.round(dur * 10) / 10,
+        p1Wins: Math.max(0, Math.min(10, Number(b.p1Wins) | 0)),
+        p2Wins: Math.max(0, Math.min(10, Number(b.p2Wins) | 0)),
+        lowRate: Number(c01(b.lowRate).toFixed(3)),
+        throwRate: Number(c01(b.throwRate).toFixed(3)),
+        jumpRate: Number(c01(b.jumpRate).toFixed(3)),
+        projRate: Number(c01(b.projRate).toFixed(3)),
+        decisions: Math.min(50000, decisions),
+        policySha: String(b.policySha || "").slice(0, 64)
+      };
+      try {
+        fs.mkdirSync(AI_OTA_DIR, { recursive: true });
+        fs.appendFileSync(AI_TELEMETRY_PATH, JSON.stringify(row) + "
+", "utf8");
+        sendJsonHttp(res, 200, { ok: true });
+      } catch { sendJsonHttp(res, 500, { ok: false, reason: "io_error" }); }
+    });
+    return true;
+  }
+  if (req.method === "POST" && urlPath === "/api/ai/publish") {
+    if (!ADMIN_AI_TOKEN || req.headers["x-admin-token"] !== ADMIN_AI_TOKEN) {
+      sendJsonHttp(res, 403, { ok: false, reason: "unauthorized" });
+      return true;
+    }
+    readJsonBodyHttp(req, 4 * 1024 * 1024, (err, b) => {
+      if (err || !b || typeof b !== "object") { sendJsonHttp(res, 400, { ok: false, reason: "invalid_body" }); return; }
+      const buf = Buffer.from(String(b.policyBase64 || ""), "base64");
+      if (buf.length < 64 || buf.length > 2 * 1024 * 1024) { sendJsonHttp(res, 400, { ok: false, reason: "invalid_size" }); return; }
+      const magic = buf.readUInt32LE(0), ver = buf.readInt32LE(4), inD = buf.readInt32LE(8), hidD = buf.readInt32LE(12), actD = buf.readInt32LE(16);
+      if (magic !== MANP_MAGIC_U32 || ver !== 1 || inD !== 66 || hidD !== 256 || actD !== 39) {
+        sendJsonHttp(res, 400, { ok: false, reason: "invalid_manp_header" }); return;
+      }
+      const hLen = buf.readInt32LE(20);
+      const rulesHash = hLen > 0 ? buf.slice(24, 24 + hLen).toString("utf8") : "";
+      const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+      let nextVer = 1;
+      if (fs.existsSync(AI_MANIFEST_PATH)) {
+        try { nextVer = (JSON.parse(fs.readFileSync(AI_MANIFEST_PATH, "utf8")).policyVersion || 0) + 1; } catch {}
+      }
+      try {
+        fs.mkdirSync(AI_OTA_DIR, { recursive: true });
+        const tmpBin = AI_POLICY_PATH + ".tmp";
+        fs.writeFileSync(tmpBin, buf);
+        fs.renameSync(tmpBin, AI_POLICY_PATH);
+        const manifest = {
+          policyVersion: Number(b.policyVersion) > nextVer ? (Number(b.policyVersion) | 0) : nextVer,
+          generation: Number(b.generation) | 0,
+          rulesHash, sha256,
+          downloadUrl: "/api/ai/policy.bytes",
+          notes: String(b.notes || "").slice(0, 180),
+          publishedAtUtc: new Date().toISOString()
+        };
+        const tmpMf = AI_MANIFEST_PATH + ".tmp";
+        fs.writeFileSync(tmpMf, JSON.stringify(manifest, null, 2), "utf8");
+        fs.renameSync(tmpMf, AI_MANIFEST_PATH);
+        sendJsonHttp(res, 200, { ok: true, manifest });
+      } catch (e) { sendJsonHttp(res, 500, { ok: false, reason: e.message }); }
+    });
+    return true;
+  }
+  return false;
 }
 
 // ---------- Watch Helpers ----------
@@ -708,6 +914,7 @@ const endWatch = id => {
 // ---------- HTTP + WebSocket Server ----------
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || "").split("?")[0];
+  if (urlPath.startsWith("/api/ai/") && handleAiOtaHttp(req, res, urlPath)) return;
   if (urlPath === "/version") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
     res.end(JSON.stringify({
@@ -721,7 +928,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
     res.end(JSON.stringify({
       status: "ok",
-      protocol: "MA204",
+      protocol: "MA210",
       version: formatBuildVer(LATEST_BUILD_VER).replace(/^v/, ""),
       latestBuildVer: LATEST_BUILD_VER,
       latestVersion: formatBuildVer(LATEST_BUILD_VER),
@@ -730,7 +937,8 @@ const server = http.createServer((req, res) => {
       onlinePlayers: players.size,
       totalRegistered: Object.keys(ladderDb.players).length,
       totalMatches: Object.keys(ladderDb.matches).length,
-      publicRooms: rooms().length
+      publicRooms: rooms().length,
+      activeTournaments: tournaments.size
     }));
   } else {
     res.writeHead(404);
@@ -1151,37 +1359,51 @@ wss.on("connection", (ws, req) => {
         break;
 
       case "tourney_create": {
-        if (activeTournament.state === "idle" || activeTournament.state === "finished") {
-          const fmt = ["elim4", "elim8", "roundrobin"].includes(m.format) ? m.format : "elim4";
-          activeTournament = {
-            state: "lobby",
-            format: fmt,
-            roundsToWin: int(m.roundsToWin, 1, 5, 2),
-            fillAI: m.fillAI !== false,
-            hostId: id,
-            players: [{ id, pid: p.pid, ip: p.ip, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false }],
-            matches: [],
-            championName: ""
-          };
-          broadcast(tourneyPayload());
+        if (tournaments.size >= 16) {
+          send(ws, { type: "error", reason: "동시 토너먼트 상한(16개)에 도달했습니다." });
+          break;
         }
+        const fmt = ["elim4", "elim8", "roundrobin"].includes(m.format) ? m.format : "elim4";
+        const newTid = (typeof m.tourneyId === "string" && m.tourneyId.trim())
+          ? m.tourneyId.trim().slice(0, 48)
+          : `t_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`;
+        if (tournaments.has(newTid)) break;
+        const hostNick = p.displayNickname || p.nickname;
+        const aiTier = int(m.aiTier, 1, 5, 3);
+        const rm = {
+          tourneyId: newTid,
+          title: (typeof m.title === "string" && m.title.trim()) ? m.title.trim().slice(0, 36) : `${hostNick}의 토너먼트`,
+          state: "lobby",
+          format: fmt,
+          roundsToWin: int(m.roundsToWin, 1, 5, 2),
+          aiTier,
+          fillAI: m.fillAI !== false,
+          hostId: id,
+          hostName: hostNick,
+          players: [{ id, pid: p.pid, ip: p.ip, nickname: hostNick, charIdx: p.charIdx, isAI: false, aiTier }],
+          matches: [],
+          championName: ""
+        };
+        tournaments.set(newTid, rm);
+        broadcast(tourneyPayload());
         break;
       }
 
       case "tourney_join": {
-        if (activeTournament.state === "lobby") {
-          const maxP = activeTournament.format === "elim8" ? 8 : (activeTournament.format === "roundrobin" ? 10 : 4);
-          const already = activeTournament.players.some(x =>
+        const rm = findTourneyRoom(m.tourneyId);
+        if (rm && rm.state === "lobby") {
+          const maxP = rm.format === "elim8" ? 8 : (rm.format === "roundrobin" ? 10 : 4);
+          const already = rm.players.some(x =>
             x.id === id ||
             (p.pid && x.pid && x.pid === p.pid) ||
             (MAX_PER_IP_DEFAULT <= 1 && x.ip && x.ip === p.ip)
           );
           if (already) {
-            send(ws, { type: "error", reason: "이미 토너먼트에 참가 신청했습니다." });
+            send(ws, { type: "error", reason: "이미 이 토너먼트에 참가 신청했습니다." });
             break;
           }
-          if (activeTournament.players.length < maxP) {
-            activeTournament.players.push({ id, pid: p.pid, ip: p.ip, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false });
+          if (rm.players.length < maxP) {
+            rm.players.push({ id, pid: p.pid, ip: p.ip, nickname: p.displayNickname || p.nickname, charIdx: p.charIdx, isAI: false, aiTier: rm.aiTier || 3 });
             broadcast(tourneyPayload());
           }
         }
@@ -1189,31 +1411,34 @@ wss.on("connection", (ws, req) => {
       }
 
       case "tourney_leave": {
-        if (activeTournament.state === "lobby") {
-          activeTournament.players = activeTournament.players.filter(x => x.id !== id);
-          if (activeTournament.players.length === 0) activeTournament.state = "idle";
-          else if (activeTournament.hostId === id) activeTournament.hostId = activeTournament.players[0].id;
+        const rm = findTourneyRoom(m.tourneyId);
+        if (rm && rm.state === "lobby") {
+          rm.players = rm.players.filter(x => x.id !== id);
+          if (rm.players.length === 0) tournaments.delete(rm.tourneyId);
+          else if (rm.hostId === id) rm.hostId = rm.players[0].id;
           broadcast(tourneyPayload());
         }
         break;
       }
 
       case "tourney_start": {
-        if (activeTournament.state === "lobby" && activeTournament.hostId === id) {
-          buildTourneyBracket();
+        const rm = findTourneyRoom(m.tourneyId);
+        if (rm && rm.state === "lobby" && rm.hostId === id) {
+          buildTourneyBracket(rm);
           broadcast(tourneyPayload());
         }
         break;
       }
 
       case "tourney_report": {
+        const rm = findTourneyRoom(m.tourneyId);
         const midx = int(m.matchIdx, -1, 128, -1);
         const winIdx = int(m.winnerIdx, -1, 16, -1);
-        if (activeTournament.state === "running" && midx >= 0 && midx < activeTournament.matches.length) {
-          const row = activeTournament.matches[midx];
-          const p1Obj = activeTournament.players[row.p1Idx];
-          const p2Obj = activeTournament.players[row.p2Idx];
-          const authorized = activeTournament.hostId === id || (p1Obj && p1Obj.id === id) || (p2Obj && p2Obj.id === id);
+        if (rm && rm.state === "running" && midx >= 0 && midx < rm.matches.length) {
+          const row = rm.matches[midx];
+          const p1Obj = rm.players[row.p1Idx];
+          const p2Obj = rm.players[row.p2Idx];
+          const authorized = rm.hostId === id || (p1Obj && p1Obj.id === id) || (p2Obj && p2Obj.id === id);
           if (!authorized) {
             send(ws, { type: "error", reason: "해당 경기 결과 보고 권한이 없습니다." });
             break;
@@ -1221,17 +1446,18 @@ wss.on("connection", (ws, req) => {
           if (row.status !== "done" && (winIdx === row.p1Idx || winIdx === row.p2Idx)) {
             row.winnerIdx = winIdx;
             row.status = "done";
-            advanceTourneyIfNeeded();
+            advanceTourneyIfNeeded(rm);
             broadcast(tourneyPayload());
-            if (activeTournament.state === "finished") broadcast(getLeaderboardPayload());
+            if (rm.state === "finished") broadcast(getLeaderboardPayload());
           }
         }
         break;
       }
 
       case "tourney_cancel": {
-        if (activeTournament.hostId === id || activeTournament.state === "finished") {
-          activeTournament = { state: "idle", format: "elim4", roundsToWin: 2, fillAI: true, hostId: "", players: [], matches: [], championName: "" };
+        const rm = findTourneyRoom(m.tourneyId);
+        if (rm && (rm.hostId === id || rm.state === "finished")) {
+          tournaments.delete(rm.tourneyId);
           broadcast(tourneyPayload());
         }
         break;
@@ -1244,15 +1470,19 @@ wss.on("connection", (ws, req) => {
     leaveWatch(id);
     endWatch(id);
     for (const k of pending.keys()) if (k.split("|").includes(id)) pending.delete(k);
-    if (activeTournament.state === "lobby") {
-      const beforeLen = activeTournament.players.length;
-      activeTournament.players = activeTournament.players.filter(x => x.id !== id);
-      if (activeTournament.players.length !== beforeLen) {
-        if (activeTournament.players.length === 0) activeTournament.state = "idle";
-        else if (activeTournament.hostId === id) activeTournament.hostId = activeTournament.players[0].id;
-        broadcast(tourneyPayload());
+    let tourneyDirty = false;
+    for (const [tid, rm] of tournaments.entries()) {
+      if (rm.state === "lobby") {
+        const beforeLen = rm.players.length;
+        rm.players = rm.players.filter(x => x.id !== id);
+        if (rm.players.length !== beforeLen) {
+          if (rm.players.length === 0) tournaments.delete(tid);
+          else if (rm.hostId === id) rm.hostId = rm.players[0].id;
+          tourneyDirty = true;
+        }
       }
     }
+    if (tourneyDirty) broadcast(tourneyPayload());
     if ((ips.get(ip) || 0) <= 1) ips.delete(ip);
     else ips.set(ip, ips.get(ip) - 1);
     broadcast({ type: "presence_count", onlineCount: players.size });
