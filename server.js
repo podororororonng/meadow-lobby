@@ -44,11 +44,25 @@ const K_PLACEMENT = 48;
 const K_NORMAL = 32;
 const INACTIVE_SEC = 30 * 86400;
 const COMP_HEROES = 9;
-// 중복 실행 차단은 playerId가 담당한다. IP 제한은 도배 방지용이라 여유 있게 둔다(같은 집/PC방 허용).
-const MAX_PER_IP_DEFAULT = Number(process.env.MAX_PER_IP || 8);
-// 호스팅 프록시 뒤에서는 소켓 주소가 프록시 주소이므로, 플랫폼이 넣어주는 헤더에서 실제 IP를 읽는다.
+// 중복 실행 차단은 playerId가 담당한다. IP 제한은 도배 방지용이라 여유 있게 둔다(같은 집/PC방/모바일 NAT 허용).
+const MAX_PER_IP_DEFAULT = Number(process.env.MAX_PER_IP || 12);
+// 호스팅 프록시 뒤에서는 소켓 주소가 프록시 주소이므로, 플랫폼 헤더 -> x-forwarded-for -> 소켓 주소 순으로 안전 폴백한다.
 const CLIENT_IP_HEADER = (process.env.CLIENT_IP_HEADER || (process.env.RENDER ? "cf-connecting-ip" : process.env.FLY_APP_NAME ? "fly-client-ip" : "")).toLowerCase();
+function resolveClientIp(req) {
+  if (!req || !req.headers) return "unknown";
+  if (CLIENT_IP_HEADER) {
+    const primary = String(req.headers[CLIENT_IP_HEADER] || "").split(",")[0].trim();
+    if (primary) return primary;
+  }
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  if (xff) return xff;
+  const fly = String(req.headers["fly-client-ip"] || "").split(",")[0].trim();
+  if (fly) return fly;
+  return (req.socket && req.socket.remoteAddress) || "unknown";
+}
 const META_DAILY_PAIR_CAP = 12;
+const MATCH_LOG_RETENTION_SEC = 30 * 86400; // 중복 방지용 matchId 로그만 30일 보관 (유저 Elo/전적/승률은 영구 보존)
+const RECENT_PAIR_TTL_MS = 45 * 60 * 1000;  // 최근 45분 내 실제 매칭/초대/온라인 대전 흔적
 
 const DB_FILE = process.env.MEADOW_LADDER_DB || path.join(__dirname, "meadow_ladder_db.json");
 const DB_BACKUP_FILE = DB_FILE + ".bak";
@@ -62,6 +76,35 @@ const pending = new Map();       // "fromSid|toSid" -> expireMs
 const pendingMatches = new Map();// matchId -> { ts, reports: Map(pid -> rep) }
 const pendingMeta = new Map();   // matchId -> { ts, reports: Map(pid -> rep) }
 const ips = new Map();           // ip -> count
+const recentMatchPairs = new Map(); // "pidA|pidB" -> expireMs (단독 보고 랜뽑 구제 + 쌩판 남 Elo 강탈 차단)
+const recentOnlineMatchPid = new Map(); // pidLower -> expireMs (최근 45분 내 온라인 대전 상태였던 유저)
+
+function pairKeyPid(a, b) {
+  const x = String(a || "").toLowerCase();
+  const y = String(b || "").toLowerCase();
+  if (!x || !y || x === y) return "";
+  return x < y ? `${x}|${y}` : `${y}|${x}`;
+}
+function markRecentMatchPair(pidA, pidB) {
+  const k = pairKeyPid(pidA, pidB);
+  if (!k) return;
+  const exp = Date.now() + RECENT_PAIR_TTL_MS;
+  recentMatchPairs.set(k, exp);
+  if (recentMatchPairs.size > 4096) {
+    const now = Date.now();
+    for (const [pk, pe] of recentMatchPairs) if (pe < now) recentMatchPairs.delete(pk);
+  }
+}
+function hasPlausibleMatchEvidence(pidA, pidB) {
+  const now = Date.now();
+  const k = pairKeyPid(pidA, pidB);
+  if (k && (recentMatchPairs.get(k) || 0) > now) return true;
+  // 둘 다 최근 45분 내 실제 온라인 매치(status==="match") 상태였다면 정상 대전 후 랜뽑으로 인정
+  const aLow = String(pidA || "").toLowerCase();
+  const bLow = String(pidB || "").toLowerCase();
+  if ((recentOnlineMatchPid.get(aLow) || 0) > now && (recentOnlineMatchPid.get(bLow) || 0) > now) return true;
+  return false;
+}
 
 function createEmptyHeroMeta() {
   const obj = {};
@@ -94,12 +137,28 @@ for (const candidate of [DB_FILE, DB_BACKUP_FILE]) {
   }
 }
 
+function pruneOldMatchLogs() {
+  const cutoff = Math.floor(Date.now() / 1000) - MATCH_LOG_RETENTION_SEC;
+  if (ladderDb.matches && typeof ladderDb.matches === "object") {
+    for (const [mid, mrec] of Object.entries(ladderDb.matches)) {
+      if (mrec && Number(mrec.createdAt) > 0 && Number(mrec.createdAt) < cutoff) delete ladderDb.matches[mid];
+    }
+  }
+  if (ladderDb.metaMatches && typeof ladderDb.metaMatches === "object") {
+    for (const [mid, mrec] of Object.entries(ladderDb.metaMatches)) {
+      if (mrec && Number(mrec.ts) > 0 && Number(mrec.ts) < cutoff) delete ladderDb.metaMatches[mid];
+    }
+  }
+}
+
+let _supaRestoreDone = false;
 let saveTimer = null;
 function saveDbSoon() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
     try {
+      pruneOldMatchLogs();
       const tmp = DB_FILE + ".tmp";
       fs.writeFileSync(tmp, JSON.stringify(ladderDb), "utf8");
       if (fs.existsSync(DB_FILE)) {
@@ -120,6 +179,7 @@ const SUPABASE_KV_TABLE = String(process.env.SUPABASE_KV_TABLE || "meadow_kv").t
 let _supaTimer = null;
 
 function pushDbToSupabaseSoon() {
+  if (!_supaRestoreDone) return; // 콜드 부트 복원 완료 전에는 절대 빈 DB로 클라우드를 덮어쓰지 않음!
   if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY || typeof fetch !== "function") return;
   if (_supaTimer) return;
   _supaTimer = setTimeout(async () => {
@@ -157,22 +217,29 @@ async function restoreDbFromSupabaseIfConfigured() {
     if (!remote || typeof remote !== "object") return;
     const localCount = Object.keys(ladderDb.players || {}).length;
     const remoteCount = Object.keys(remote.players || {}).length;
-    if (remoteCount > localCount) {
-      ladderDb.players = Object.assign({}, remote.players || {}, ladderDb.players || {});
+    const localMatchCount = Object.keys(ladderDb.matches || {}).length;
+    const remoteMatchCount = Object.keys(remote.matches || {}).length;
+    if (remoteCount > localCount || (remoteCount === localCount && remoteMatchCount >= localMatchCount && remoteCount > 0)) {
+      const mergedPlayers = Object.assign({}, remote.players || {});
+      for (const [k, lrec] of Object.entries(ladderDb.players || {})) {
+        const rrec = mergedPlayers[k];
+        if (!rrec || (lrec.updatedAt || 0) > (rrec.updatedAt || 0)) mergedPlayers[k] = lrec;
+      }
+      ladderDb.players = mergedPlayers;
       ladderDb.matches = Object.assign({}, remote.matches || {}, ladderDb.matches || {});
-      if (remote.heroMeta) ladderDb.heroMeta = remote.heroMeta;
-      if (remote.matchups) ladderDb.matchups = remote.matchups;
+      if (remote.heroMeta && localMatchCount === 0) ladderDb.heroMeta = remote.heroMeta;
+      if (remote.matchups && localMatchCount === 0) ladderDb.matchups = remote.matchups;
       if (remote.metaMatches) ladderDb.metaMatches = Object.assign({}, remote.metaMatches || {}, ladderDb.metaMatches || {});
       if (Array.isArray(remote.chatHistory) && ladderDb.chatHistory.length === 0)
         ladderDb.chatHistory = remote.chatHistory.slice(-MAX_CHAT_HISTORY);
-      console.log(`[Supabase] Restored ${Object.keys(ladderDb.players).length} players from cloud backup!`);
-      saveDbSoon();
+      console.log(`[Supabase] Restored ${Object.keys(ladderDb.players).length} players (${Object.keys(ladderDb.matches).length} matches) from cloud backup!`);
     }
   } catch (e) {
     console.warn("[Supabase] Restore warning:", e.message);
+  } finally {
+    _supaRestoreDone = true;
   }
 }
-restoreDbFromSupabaseIfConfigured();
 
 // ---------- Sanitizers ----------
 const safeText = (v, n = 120) => {
@@ -1111,8 +1178,7 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: 8192, perMessageDeflate: false });
 
 wss.on("connection", (ws, req) => {
-  const forwarded = CLIENT_IP_HEADER ? String(req.headers[CLIENT_IP_HEADER] || "").split(",")[0].trim() : "";
-  const ip = forwarded || req.socket.remoteAddress || "unknown";
+  const ip = resolveClientIp(req);
   const limit = MAX_PER_IP_DEFAULT;
   if ((ips.get(ip) || 0) >= limit) {
     send(ws, { type: "error", code: "DUPLICATE_SESSION", reason: "같은 IP에서 이미 접속 중입니다. (중복 접속 차단)" });
@@ -1141,36 +1207,40 @@ wss.on("connection", (ws, req) => {
     botWins: 0, botLosses: 0, streak: 0, bestStreak: 0,
     charW: DEF_CSV_0, charL: DEF_CSV_0, charLv: DEF_CSV_1,
     cc: "GL", deviceIcon: 0, buildVer: 0,
-    code: "", roomName: "", lastState: Date.now(), lastChat: 0, lastInvite: 0,
-    alive: true, lastMessage: 0, burst: 0, rateStart: Date.now()
+    code: "", roomName: "", lastState: Date.now(), lastChat: 0, lastInvite: 0, lastEmote: 0,
+    registered: false, connectedAt: Date.now(),
+    alive: true, missedPongs: 0, lastMessage: 0, burst: 0, rateStart: Date.now()
   };
 
   ips.set(ip, (ips.get(ip) || 0) + 1);
   players.set(id, p);
 
+  const regCount = () => [...players.values()].filter(x => x.registered).length;
   send(ws, {
     type: "welcome",
     id,
-    peers: [...players.values()].filter(x => x.id !== id).map(peerPayload),
+    peers: [...players.values()].filter(x => x.id !== id && x.registered).map(peerPayload),
     rooms: rooms(),
     chatHistory: ladderDb.chatHistory.slice(-MAX_CHAT_HISTORY),
     protocol: 2,
-    onlineCount: players.size,
+    onlineCount: regCount(),
     latestBuildVer: LATEST_BUILD_VER,
     minBuildVer: MIN_BUILD_VER
   });
   send(ws, tourneyPayload());
   send(ws, getLeaderboardPayload());
   send(ws, getMetaStatsPayload());
-  broadcast({ type: "presence_count", onlineCount: players.size });
-  broadcast({ type: "peer_state", ...peerPayload(p) }, id);
+  // [v2.11 FIX] 미등록(register_profile 이전) 소켓은 절대 peer_state/presence로 브로드캐스트하지 않음 ([GL] Player 유령 원천 차단!)
 
-  ws.on("pong", () => (p.alive = true));
+  ws.on("pong", () => { p.alive = true; p.missedPongs = 0; });
   ws.on("message", (raw, binary) => {
     if (binary) return;
+    p.alive = true;
+    p.missedPongs = 0;
     const now = Date.now();
     if (now - p.rateStart >= 1000) { p.rateStart = now; p.burst = 0; }
-    if (++p.burst > 40) { if (p.burst > 100) ws.close(1008, "rate"); return; }
+    // 관전 호스트/재접속 시 정상 버스트 허용 (80 초과 시 조용히 스킵, 250 초과 명백한 봇 도배만 차단)
+    if (++p.burst > 80) { if (p.burst > 250) ws.close(1008, "rate"); return; }
 
     let m;
     try { m = JSON.parse(raw.toString("utf8")); } catch { return; }
@@ -1192,14 +1262,14 @@ wss.on("connection", (ws, req) => {
         for (const other of [...players.values()]) {
           if (other.id !== id && other.pid && other.pid.toLowerCase() === pid.toLowerCase()) {
             try { send(other.ws, { type: "error", code: "SESSION_REPLACED", reason: "새 연결이 감지되어 이전 세션을 종료합니다." }); } catch {}
+            removePlayerSession(other.id);
             try { other.ws.close(4001, "session_replaced"); } catch {}
-            players.delete(other.id);
-            broadcast({ type: "peer_left", id: other.id }, other.id);
           }
         }
         const existingBefore = ladderDb.players[pid];
         const prevNick = existingBefore ? existingBefore.nickname : p.nickname;
         p.pid = pid;
+        p.registered = true;
         // [v2.10 영구 닉네임 잠금] 이미 닉네임이 확정된 유저는 클라이언트 변조로 이름을 바꾸지 못하도록 기존 닉네임 보존!
         const incomingNick = (existingBefore && existingBefore.nicknameLocked) ? existingBefore.nickname : (m.nickname || p.nickname);
         const rec = getOrCreateDbPlayer(pid, incomingNick, m.mainChar, m.charW, m.charL, m.charLv);
@@ -1224,8 +1294,11 @@ wss.on("connection", (ws, req) => {
           peakElo: rec.peakElo,
           lastDelta: rec.lastDelta,
           recent: rec.recent || [],
-          tourneyWins: rec.tourneyWins || 0
+          tourneyWins: rec.tourneyWins || 0,
+          nicknameLocked: !!rec.nicknameLocked,
+          lastNicknameChangeAt: Number(rec.lastNicknameChangeAt || 0)
         });
+        broadcast({ type: "presence_count", onlineCount: regCount() });
         broadcast({ type: "peer_state", ...peerPayload(p) }, id);
         broadcast(getLeaderboardPayload());
         if (prevNick !== rec.nickname && p.code) publishRooms();
@@ -1269,6 +1342,7 @@ wss.on("connection", (ws, req) => {
         p.displayNickname = disambiguateNick(pid, rec.nickname);
         send(ws, { type: "nickname_result", ok: true, nickname: rec.nickname, displayNickname: p.displayNickname, reason: "닉네임이 변경되었습니다." });
         const tourneyChanged = syncTourneyPlayerNickname(id, pid, p.displayNickname);
+        broadcast({ type: "presence_count", onlineCount: regCount() });
         broadcast({ type: "peer_state", ...peerPayload(p) }, id);
         broadcast(getLeaderboardPayload());
         if (p.code) publishRooms();
@@ -1402,6 +1476,28 @@ wss.on("connection", (ws, req) => {
         p.cc = safeCc(m.cc);
         p.deviceIcon = int(m.deviceIcon, 0, 3, 0);
         p.buildVer = int(m.buildVer, 0, 99999, 0);
+        if (p.buildVer > 0 && MIN_BUILD_VER > 0 && p.buildVer < MIN_BUILD_VER) {
+          send(ws, {
+            type: "version_kick",
+            minBuildVer: MIN_BUILD_VER,
+            latestBuildVer: LATEST_BUILD_VER,
+            reason: `구버전(${formatBuildVer(p.buildVer)})입니다. 최신 버전(${formatBuildVer(LATEST_BUILD_VER)})으로 업데이트해 주세요.`
+          });
+          try { ws.close(4002, "outdated_client"); } catch {}
+          return;
+        }
+        if (p.pid && p.status === "match") {
+          recentOnlineMatchPid.set(p.pid.toLowerCase(), now + RECENT_PAIR_TTL_MS);
+          if (p.opponentName) {
+            const oppLow = p.opponentName.trim().toLowerCase();
+            for (const o of players.values()) {
+              if (o.id !== id && o.pid && ((o.displayNickname || o.nickname || "").trim().toLowerCase() === oppLow)) {
+                markRecentMatchPair(p.pid, o.pid);
+                break;
+              }
+            }
+          }
+        }
 
         if (p.pid) {
           const prevRecNick = ladderDb.players[p.pid] ? ladderDb.players[p.pid].nickname : "";
@@ -1521,6 +1617,7 @@ wss.on("connection", (ws, req) => {
         }
         p.lastInvite = now;
         pending.set(id + "|" + q.id, now + 18000);
+        if (p.pid && q.pid) markRecentMatchPair(p.pid, q.pid);
         send(q.ws, {
           type: "duel_invite",
           id,
@@ -1654,32 +1751,52 @@ wss.on("connection", (ws, req) => {
         }
         break;
       }
+
+      case "emote": {
+        if (!p.registered) break;
+        const emIdx = Math.floor(Number(m.emoteIdx));
+        if (!Number.isFinite(emIdx) || emIdx < 1 || emIdx > 8) break;
+        if (now - p.lastEmote < 400) break;
+        p.lastEmote = now;
+        broadcast({ type: "peer_emote", id, pid: p.pid, emoteIdx: emIdx }, id);
+        break;
+      }
     }
   });
 
-  const close = () => {
-    if (!players.delete(id)) return;
-    leaveWatch(id);
-    endWatch(id);
-    for (const k of pending.keys()) if (k.split("|").includes(id)) pending.delete(k);
+  function removePlayerSession(targetId) {
+    const victim = players.get(targetId);
+    if (!victim) return false;
+    players.delete(targetId);
+    leaveWatch(targetId);
+    endWatch(targetId);
+    for (const k of pending.keys()) if (k.split("|").includes(targetId)) pending.delete(k);
     let tourneyDirty = false;
     for (const [tid, rm] of tournaments.entries()) {
       if (rm.state === "lobby") {
         const beforeLen = rm.players.length;
-        rm.players = rm.players.filter(x => x.id !== id);
+        rm.players = rm.players.filter(x => x.id !== targetId);
         if (rm.players.length !== beforeLen) {
           if (rm.players.length === 0) tournaments.delete(tid);
-          else if (rm.hostId === id) rm.hostId = rm.players[0].id;
+          else if (rm.hostId === targetId) rm.hostId = rm.players[0].id;
           tourneyDirty = true;
         }
       }
     }
     if (tourneyDirty) broadcast(tourneyPayload());
-    if ((ips.get(ip) || 0) <= 1) ips.delete(ip);
-    else ips.set(ip, ips.get(ip) - 1);
-    broadcast({ type: "presence_count", onlineCount: players.size });
-    broadcast({ type: "peer_left", id });
-    publishRooms();
+    const vIp = victim.ip || ip;
+    if ((ips.get(vIp) || 0) <= 1) ips.delete(vIp);
+    else ips.set(vIp, ips.get(vIp) - 1);
+    if (victim.registered) {
+      broadcast({ type: "presence_count", onlineCount: regCount() });
+      broadcast({ type: "peer_left", id: targetId });
+      publishRooms();
+    }
+    return true;
+  }
+
+  const close = () => {
+    removePlayerSession(id);
   };
   ws.on("close", close);
   ws.on("error", () => { try { ws.terminate(); } catch {} });
@@ -1713,6 +1830,12 @@ const settleSweeper = setInterval(() => {
     if (reps.length === 1 && reps[0].oppId) {
       const r1 = reps[0];
       const oppKey = findDbPlayerKey(r1.oppId) || r1.oppId;
+      // [안전 균형] 상대가 랜뽑해도 최근 45분 내 실제 대전/초대 흔적이 있으면 정상 정산!
+      // 반대로 싸운 적 없는 남의 ID를 찔러 넣은 가짜 보고는 밴 없이 조용히 정산만 무시.
+      if (!hasPlausibleMatchEvidence(r1.pid, oppKey)) {
+        console.warn(`[MATCH] Ignored unverified solo report (${mk}): ${r1.pid} vs ${oppKey}`);
+        continue;
+      }
       const oppRec = ladderDb.players[oppKey];
       const r2 = {
         pid: oppKey, oppId: r1.pid, nickname: oppRec ? oppRec.nickname : "Player",
@@ -1730,6 +1853,7 @@ const settleSweeper = setInterval(() => {
     if (reps.length === 1 && reps[0].oppId && reps[0].oppChar >= 0) {
       const r1 = reps[0];
       const oppKey = findDbPlayerKey(r1.oppId) || r1.oppId;
+      if (!hasPlausibleMatchEvidence(r1.pid, oppKey)) continue;
       const r2 = {
         pid: oppKey, oppId: r1.pid, won: !r1.won, mainChar: r1.oppChar,
         durationSec: r1.durationSec, roundsPlayed: r1.roundsPlayed, forfeited: false
@@ -1744,13 +1868,28 @@ settleSweeper.unref();
 const heartbeat = setInterval(() => {
   const now = Date.now();
   for (const [k, v] of pending) if (v < now) pending.delete(k);
-  for (const p of players.values()) {
-    if (!p.alive) { try { p.ws.terminate(); } catch {} continue; }
+  for (const [k, v] of recentMatchPairs) if (v < now) recentMatchPairs.delete(k);
+  for (const [k, v] of recentOnlineMatchPid) if (v < now) recentOnlineMatchPid.delete(k);
+  for (const p of [...players.values()]) {
+    // 모바일/느린 회선 배려: 미등록 유예 35초, 핑 3회 연속 미응답(30초) 시에만 정리
+    if (!p.registered && now - (p.connectedAt || now) > 35000) {
+      try { p.ws.terminate(); } catch {}
+      continue;
+    }
+    if (!p.alive) {
+      p.missedPongs = (p.missedPongs || 0) + 1;
+      if (p.missedPongs >= 3) {
+        try { p.ws.terminate(); } catch {}
+        continue;
+      }
+    }
     p.alive = false;
     try { p.ws.ping(); } catch {}
-    if (p.code && now - p.lastState > 22000) { p.code = ""; p.roomName = ""; publishRooms(); }
+    if (p.code && now - p.lastState > 25000) { p.code = ""; p.roomName = ""; publishRooms(); }
   }
 }, 10000);
 heartbeat.unref();
 
-server.listen(PORT, "0.0.0.0", () => console.log(`MeadowArena ${formatBuildVer(LATEST_BUILD_VER)} global lobby listening on`, PORT));
+restoreDbFromSupabaseIfConfigured().finally(() => {
+  server.listen(PORT, "0.0.0.0", () => console.log(`MeadowArena ${formatBuildVer(LATEST_BUILD_VER)} global lobby listening on`, PORT));
+});
