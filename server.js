@@ -1034,6 +1034,16 @@ const RESEND_FROM_EMAIL = String(process.env.RESEND_FROM_EMAIL || "MeadowArena B
 const BUG_DISCORD_WEBHOOK = String(process.env.BUG_DISCORD_WEBHOOK || "").trim();
 const bugRateMap = new Map();
 
+function handleBugReportStatusHttp(req, res) {
+  sendJsonHttp(res, 200, {
+    ok: true,
+    emailConfigured: Boolean(RESEND_API_KEY),
+    discordConfigured: Boolean(BUG_DISCORD_WEBHOOK),
+    toEmail: BUG_REPORT_TO_EMAIL ? (BUG_REPORT_TO_EMAIL.split("@")[0].slice(0, 2) + "***@" + (BUG_REPORT_TO_EMAIL.split("@")[1] || "")) : ""
+  });
+  return true;
+}
+
 function handleBugReportHttp(req, res) {
   if (req.method === "OPTIONS") {
     res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type" });
@@ -1092,6 +1102,7 @@ function handleBugReportHttp(req, res) {
     ].join("\n");
 
     let emailSent = false;
+    let emailError = "";
     if (RESEND_API_KEY && typeof fetch === "function") {
       try {
         const er = await fetch("https://api.resend.com/emails", {
@@ -1105,21 +1116,47 @@ function handleBugReportHttp(req, res) {
           })
         });
         emailSent = er.ok;
-        if (!er.ok) console.warn(`[BugReport] Resend HTTP ${er.status}`);
-      } catch (e) { console.warn("[BugReport] Resend error:", e.message); }
+        if (!er.ok) {
+          emailError = `resend_http_${er.status}`;
+          console.warn(`[BugReport] Resend HTTP ${er.status}`);
+        }
+      } catch (e) {
+        emailError = e.message || "resend_error";
+        console.warn("[BugReport] Resend error:", e.message);
+      }
+    } else if (!RESEND_API_KEY) {
+      emailError = "RESEND_API_KEY_unset";
     }
 
+    let discordSent = false;
+    let discordError = "";
     if (BUG_DISCORD_WEBHOOK && typeof fetch === "function") {
       try {
-        await fetch(BUG_DISCORD_WEBHOOK, {
+        const dr = await fetch(BUG_DISCORD_WEBHOOK, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ content: "```\n" + summaryText.slice(0, 1900) + "\n```" })
         });
-      } catch (e) { console.warn("[BugReport] Discord webhook error:", e.message); }
+        discordSent = dr.ok;
+        if (!dr.ok) {
+          discordError = `discord_http_${dr.status}`;
+          console.warn(`[BugReport] Discord HTTP ${dr.status}`);
+        }
+      } catch (e) {
+        discordError = e.message || "discord_error";
+        console.warn("[BugReport] Discord webhook error:", e.message);
+      }
+    } else if (!BUG_DISCORD_WEBHOOK) {
+      discordError = "BUG_DISCORD_WEBHOOK_unset";
     }
 
-    sendJsonHttp(res, 200, { ok: true, emailSent });
+    const hint = (!emailSent && !discordSent)
+      ? (!RESEND_API_KEY && !BUG_DISCORD_WEBHOOK
+          ? "Set RESEND_API_KEY or BUG_DISCORD_WEBHOOK on Render"
+          : [emailError, discordError].filter(Boolean).join(" / "))
+      : "";
+
+    sendJsonHttp(res, 200, { ok: true, saved: true, emailSent, discordSent, emailError, discordError, hint });
   });
   return true;
 }
@@ -1141,6 +1178,7 @@ const endWatch = id => {
 // ---------- HTTP + WebSocket Server ----------
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || "").split("?")[0];
+  if (urlPath === "/api/bug-report/status" && handleBugReportStatusHttp(req, res)) return;
   if (urlPath === "/api/bug-report" && handleBugReportHttp(req, res)) return;
   if (urlPath.startsWith("/api/ai/") && handleAiOtaHttp(req, res, urlPath)) return;
   if (urlPath === "/version") {
@@ -1197,6 +1235,8 @@ wss.on("connection", (ws, req) => {
     return;
   }
 
+  const rawHdrCc = String(req.headers["cf-ipcountry"] || req.headers["x-country-code"] || req.headers["x-appengine-country"] || "").trim().toUpperCase();
+  const initialCc = /^[A-Z]{2}$/.test(rawHdrCc) && rawHdrCc !== "XX" && rawHdrCc !== "ZZ" ? rawHdrCc : "GL";
   const id = crypto.randomUUID();
   const p = {
     id, ws, ip, pid: "", authElo: null,
@@ -1206,7 +1246,7 @@ wss.on("connection", (ws, req) => {
     rating: ELO_START, wins: 0, losses: 0, onlineWins: 0, onlineLosses: 0,
     botWins: 0, botLosses: 0, streak: 0, bestStreak: 0,
     charW: DEF_CSV_0, charL: DEF_CSV_0, charLv: DEF_CSV_1,
-    cc: "GL", deviceIcon: 0, buildVer: 0,
+    cc: initialCc, deviceIcon: 0, buildVer: 0,
     code: "", roomName: "", lastState: Date.now(), lastChat: 0, lastInvite: 0, lastEmote: 0,
     registered: false, connectedAt: Date.now(),
     alive: true, missedPongs: 0, lastMessage: 0, burst: 0, rateStart: Date.now()
@@ -1219,6 +1259,7 @@ wss.on("connection", (ws, req) => {
   send(ws, {
     type: "welcome",
     id,
+    cc: initialCc,
     peers: [...players.values()].filter(x => x.id !== id && x.registered).map(peerPayload),
     rooms: rooms(),
     chatHistory: ladderDb.chatHistory.slice(-MAX_CHAT_HISTORY),
@@ -1479,9 +1520,11 @@ wss.on("connection", (ws, req) => {
         if (p.buildVer > 0 && MIN_BUILD_VER > 0 && p.buildVer < MIN_BUILD_VER) {
           send(ws, {
             type: "version_kick",
+            code: "VERSION_MISMATCH",
             minBuildVer: MIN_BUILD_VER,
             latestBuildVer: LATEST_BUILD_VER,
-            reason: `구버전(${formatBuildVer(p.buildVer)})입니다. 최신 버전(${formatBuildVer(LATEST_BUILD_VER)})으로 업데이트해 주세요.`
+            localBuildVer: p.buildVer,
+            reason: `Outdated client (${formatBuildVer(p.buildVer)}). Please update to ${formatBuildVer(LATEST_BUILD_VER)}.`
           });
           try { ws.close(4002, "outdated_client"); } catch {}
           return;
