@@ -1,5 +1,5 @@
 "use strict";
-// MeadowArena v2.11 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
+// MeadowArena v2.12 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
 // Zero new dependencies: uses only built-in http, crypto, fs, path + existing ws.
 // Combat gameplay stays on encrypted Unity Relay (no frame forwarding).
 
@@ -11,7 +11,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_USERS = Number(process.env.MAX_USERS || 50);
-const SERVER_CODE_BUILD_VER = 211;
+const SERVER_CODE_BUILD_VER = 212;
 const LATEST_BUILD_VER = Math.max(SERVER_CODE_BUILD_VER, Number(process.env.LATEST_BUILD_VER || SERVER_CODE_BUILD_VER));
 const MIN_BUILD_VER = Math.max(SERVER_CODE_BUILD_VER, Number(process.env.MIN_BUILD_VER || SERVER_CODE_BUILD_VER));
 const MAX_CHAT_HISTORY = 300;
@@ -993,7 +993,8 @@ function handleAiOtaHttp(req, res, urlPath) {
       const buf = Buffer.from(String(b.policyBase64 || ""), "base64");
       if (buf.length < 64 || buf.length > 2 * 1024 * 1024) { sendJsonHttp(res, 400, { ok: false, reason: "invalid_size" }); return; }
       const magic = buf.readUInt32LE(0), ver = buf.readInt32LE(4), inD = buf.readInt32LE(8), hidD = buf.readInt32LE(12), actD = buf.readInt32LE(16);
-      if (magic !== MANP_MAGIC_U32 || ver !== 1 || inD !== 66 || hidD !== 256 || actD !== 39) {
+      const validManp = (ver === 1 && inD === 66) || (ver === 2 && inD === 84);
+      if (magic !== MANP_MAGIC_U32 || !validManp || hidD !== 256 || actD !== 39) {
         sendJsonHttp(res, 400, { ok: false, reason: "invalid_manp_header" }); return;
       }
       const hLen = buf.readInt32LE(20);
@@ -1195,7 +1196,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
     res.end(JSON.stringify({
       status: "ok",
-      protocol: "MA211",
+      protocol: "MA212",
       version: formatBuildVer(LATEST_BUILD_VER).replace(/^v/, ""),
       latestBuildVer: LATEST_BUILD_VER,
       latestVersion: formatBuildVer(LATEST_BUILD_VER),
