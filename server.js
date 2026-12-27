@@ -1,5 +1,5 @@
 "use strict";
-// MeadowArena v2.12 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
+// MeadowArena v2.20 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
 // Zero new dependencies: uses only built-in http, crypto, fs, path + existing ws.
 // Combat gameplay stays on encrypted Unity Relay (no frame forwarding).
 
@@ -11,7 +11,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_USERS = Number(process.env.MAX_USERS || 50);
-const SERVER_CODE_BUILD_VER = 212;
+const SERVER_CODE_BUILD_VER = 220;
 const LATEST_BUILD_VER = Math.max(SERVER_CODE_BUILD_VER, Number(process.env.LATEST_BUILD_VER || SERVER_CODE_BUILD_VER));
 const MIN_BUILD_VER = Math.max(SERVER_CODE_BUILD_VER, Number(process.env.MIN_BUILD_VER || SERVER_CODE_BUILD_VER));
 const MAX_CHAT_HISTORY = 300;
@@ -1196,7 +1196,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
     res.end(JSON.stringify({
       status: "ok",
-      protocol: "MA212",
+      protocol: "MA220",
       version: formatBuildVer(LATEST_BUILD_VER).replace(/^v/, ""),
       latestBuildVer: LATEST_BUILD_VER,
       latestVersion: formatBuildVer(LATEST_BUILD_VER),
