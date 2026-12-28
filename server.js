@@ -1,5 +1,5 @@
 "use strict";
-// MeadowArena v2.20 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
+// MeadowArena v2.21 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
 // Zero new dependencies: uses only built-in http, crypto, fs, path + existing ws.
 // Combat gameplay stays on encrypted Unity Relay (no frame forwarding).
 
@@ -11,7 +11,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_USERS = Number(process.env.MAX_USERS || 50);
-const SERVER_CODE_BUILD_VER = 220;
+const SERVER_CODE_BUILD_VER = 221;
 const LATEST_BUILD_VER = Math.max(SERVER_CODE_BUILD_VER, Number(process.env.LATEST_BUILD_VER || SERVER_CODE_BUILD_VER));
 const MIN_BUILD_VER = Math.max(SERVER_CODE_BUILD_VER, Number(process.env.MIN_BUILD_VER || SERVER_CODE_BUILD_VER));
 const MAX_CHAT_HISTORY = 300;
@@ -204,7 +204,7 @@ function pushDbToSupabaseSoon() {
 }
 
 async function restoreDbFromSupabaseIfConfigured() {
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY || typeof fetch !== "function") return;
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY || typeof fetch !== "function") { _supaRestoreDone = true; return; }
   try {
     const resp = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_KV_TABLE}?key=eq.ladder_db&select=value`, {
       headers: {
@@ -212,7 +212,7 @@ async function restoreDbFromSupabaseIfConfigured() {
         "Authorization": `Bearer ${SUPABASE_SERVICE_KEY}`
       }
     });
-    if (!resp.ok) { console.warn(`[Supabase] Restore HTTP ${resp.status}`); return; }
+    if (!resp.ok) { console.warn(`[Supabase] Restore HTTP ${resp.status} — cloud push kept paused to protect remote DB`); return; }
     const rows = await resp.json();
     const remote = Array.isArray(rows) && rows[0] && rows[0].value ? rows[0].value : null;
     if (!remote || typeof remote !== "object") return;
@@ -235,10 +235,9 @@ async function restoreDbFromSupabaseIfConfigured() {
         ladderDb.chatHistory = remote.chatHistory.slice(-MAX_CHAT_HISTORY);
       console.log(`[Supabase] Restored ${Object.keys(ladderDb.players).length} players (${Object.keys(ladderDb.matches).length} matches) from cloud backup!`);
     }
-  } catch (e) {
-    console.warn("[Supabase] Restore warning:", e.message);
-  } finally {
     _supaRestoreDone = true;
+  } catch (e) {
+    console.warn("[Supabase] Restore warning (cloud push paused to avoid wiping remote DB):", e.message);
   }
 }
 
@@ -663,6 +662,8 @@ const peerPayload = p => ({
   charIdx: p.charIdx,
   skinIdx: p.skinIdx,
   x: p.x,
+  y: p.y || 0,
+  act: p.act || 0,
   facing: p.facing,
   walking: p.walking,
   cafe: p.cafe,
@@ -1196,7 +1197,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
     res.end(JSON.stringify({
       status: "ok",
-      protocol: "MA220",
+      protocol: "MA221",
       version: formatBuildVer(LATEST_BUILD_VER).replace(/^v/, ""),
       latestBuildVer: LATEST_BUILD_VER,
       latestVersion: formatBuildVer(LATEST_BUILD_VER),
@@ -1243,7 +1244,7 @@ wss.on("connection", (ws, req) => {
   const p = {
     id, ws, ip, pid: "", authElo: null,
     nickname: "Player", displayNickname: "Player",
-    charIdx: 0, skinIdx: 0, x: 0, facing: 1, walking: false, cafe: false,
+    charIdx: 0, skinIdx: 0, x: 0, y: 0, act: 0, facing: 1, walking: false, cafe: false,
     status: "menu", spectateHost: false, opponentName: "",
     rating: ELO_START, wins: 0, losses: 0, onlineWins: 0, onlineLosses: 0,
     botWins: 0, botLosses: 0, streak: 0, bestStreak: 0,
@@ -1301,7 +1302,7 @@ wss.on("connection", (ws, req) => {
       case "register_profile": {
         const regBuildVer = int(m.buildVer, 0, 99999, 0);
         if (regBuildVer > 0) p.buildVer = regBuildVer;
-        if (p.buildVer > 0 && MIN_BUILD_VER > 0 && p.buildVer < MIN_BUILD_VER) {
+        if (MIN_BUILD_VER > 0 && p.buildVer < MIN_BUILD_VER) {
           send(ws, {
             type: "version_kick",
             code: "VERSION_MISMATCH",
@@ -1416,9 +1417,10 @@ wss.on("connection", (ws, req) => {
         break;
 
       case "online_result": {
+        if (!p.registered || !p.pid) break;
         if (m.isAiMatch === true || m.mode === "ai" || m.mode === "rl" || m.mode === "training") break;
         for (const [mk, mv] of pendingMeta) if (now - mv.ts > 600000) pendingMeta.delete(mk);
-        const rawPid = p.pid || safePid(m.playerId);
+        const rawPid = p.pid;
         const pid = findDbPlayerKey(rawPid) || rawPid;
         const matchId = safeMatchId(m.matchId);
         const rawOpp = safePid(m.opponentId);
@@ -1461,9 +1463,10 @@ wss.on("connection", (ws, req) => {
       }
 
       case "match_report": {
+        if (!p.registered || !p.pid) break;
         if (m.isAiMatch === true || m.mode === "ai" || m.mode === "rl" || m.mode === "training") break;
         for (const [mk, mv] of pendingMatches) if (now - mv.ts > 600000) pendingMatches.delete(mk);
-        const rawPid = p.pid || safePid(m.playerId);
+        const rawPid = p.pid;
         const pid = findDbPlayerKey(rawPid) || rawPid;
         const matchId = safeMatchId(m.matchId);
         const rawOpp = safePid(m.opponentId);
@@ -1501,7 +1504,8 @@ wss.on("connection", (ws, req) => {
       }
 
       case "state": {
-        if (now - p.lastMessage < 70) return;
+        if (!p.registered) return;
+        if (now - p.lastMessage < 50) return;
         p.lastMessage = now;
         p.lastState = now;
         const old = p.code + "|" + p.roomName + "|" + p.displayNickname;
@@ -1512,7 +1516,9 @@ wss.on("connection", (ws, req) => {
         p.cafe = m.cafe === true;
         p.charIdx = int(m.charIdx, 0, COMP_HEROES - 1, 0);
         p.skinIdx = int(m.skinIdx, 0, 7, 0);
-        p.x = Number.isFinite(m.x) ? Math.max(-39.5, Math.min(39.5, m.x)) : 0;
+        p.x = Number.isFinite(m.x) ? Math.max(-152.0, Math.min(152.0, m.x)) : 0;
+        p.y = Number.isFinite(m.y) ? Math.max(-1.0, Math.min(45.0, m.y)) : 0;
+        p.act = int(m.act, 0, 20, 0);
         p.facing = m.facing === -1 ? -1 : 1;
         p.walking = m.walking === true;
         p.status = VALID_STATUSES.has(m.status) ? m.status : (p.cafe ? "cafe" : "menu");
@@ -1533,7 +1539,7 @@ wss.on("connection", (ws, req) => {
         p.cc = safeCc(m.cc);
         p.deviceIcon = int(m.deviceIcon, 0, 3, 0);
         p.buildVer = int(m.buildVer, 0, 99999, 0);
-        if (p.buildVer > 0 && MIN_BUILD_VER > 0 && p.buildVer < MIN_BUILD_VER) {
+        if (MIN_BUILD_VER > 0 && p.buildVer < MIN_BUILD_VER) {
           send(ws, {
             type: "version_kick",
             code: "VERSION_MISMATCH",
@@ -1676,7 +1682,6 @@ wss.on("connection", (ws, req) => {
         }
         p.lastInvite = now;
         pending.set(id + "|" + q.id, now + 18000);
-        if (p.pid && q.pid) markRecentMatchPair(p.pid, q.pid);
         send(q.ws, {
           type: "duel_invite",
           id,
@@ -1792,8 +1797,24 @@ wss.on("connection", (ws, req) => {
             break;
           }
           if (row.status !== "done" && (winIdx === row.p1Idx || winIdx === row.p2Idx)) {
+            const bothHuman = p1Obj && p2Obj && !p1Obj.isAI && !p2Obj.isAI;
+            if (bothHuman && rm.hostId !== id) {
+              if (!row._votes) row._votes = {};
+              row._votes[id] = winIdx;
+              const v1 = row._votes[p1Obj.id], v2 = row._votes[p2Obj.id];
+              if (v1 === undefined || v2 === undefined) {
+                send(ws, { type: "tourney_state_ack", tourneyId: rm.tourneyId, matchIdx: midx, waitingOpponent: true });
+                break;
+              }
+              if (v1 !== v2) {
+                row._votes = {};
+                send(ws, { type: "error", reason: "양측 경기 결과 보고가 일치하지 않습니다. 호스트가 판정할 수 있습니다." });
+                break;
+              }
+            }
             row.winnerIdx = winIdx;
             row.status = "done";
+            delete row._votes;
             advanceTourneyIfNeeded(rm);
             broadcast(tourneyPayload());
             if (rm.state === "finished") broadcast(getLeaderboardPayload());
@@ -1839,6 +1860,22 @@ wss.on("connection", (ws, req) => {
           if (rm.players.length === 0) tournaments.delete(tid);
           else if (rm.hostId === targetId) rm.hostId = rm.players[0].id;
           tourneyDirty = true;
+        }
+      } else if (rm.state === "running") {
+        const pIdx = rm.players.findIndex(x => x && x.id === targetId);
+        if (pIdx >= 0) {
+          for (const row of rm.matches) {
+            if (row.status !== "done" && (row.p1Idx === pIdx || row.p2Idx === pIdx)) {
+              row.winnerIdx = row.p1Idx === pIdx ? row.p2Idx : row.p1Idx;
+              row.status = "done";
+              tourneyDirty = true;
+            }
+          }
+          if (rm.hostId === targetId) {
+            const aliveHuman = rm.players.find(x => x && !x.isAI && x.id !== targetId && players.has(x.id));
+            if (aliveHuman) rm.hostId = aliveHuman.id;
+          }
+          if (tourneyDirty) advanceTourneyIfNeeded(rm);
         }
       }
     }
