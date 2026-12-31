@@ -1,5 +1,5 @@
 "use strict";
-// MeadowArena v2.21 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
+// MeadowArena v2.24 Global Lobby Server (Node.js / Render drop-in replacement for server.js)
 // Zero new dependencies: uses only built-in http, crypto, fs, path + existing ws.
 // Combat gameplay stays on encrypted Unity Relay (no frame forwarding).
 
@@ -11,7 +11,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_USERS = Number(process.env.MAX_USERS || 50);
-const SERVER_CODE_BUILD_VER = 221;
+const SERVER_CODE_BUILD_VER = 224;
 const LATEST_BUILD_VER = Math.max(SERVER_CODE_BUILD_VER, Number(process.env.LATEST_BUILD_VER || SERVER_CODE_BUILD_VER));
 const MIN_BUILD_VER = Math.max(SERVER_CODE_BUILD_VER, Number(process.env.MIN_BUILD_VER || SERVER_CODE_BUILD_VER));
 const MAX_CHAT_HISTORY = 300;
@@ -224,7 +224,16 @@ async function restoreDbFromSupabaseIfConfigured() {
       const mergedPlayers = Object.assign({}, remote.players || {});
       for (const [k, lrec] of Object.entries(ladderDb.players || {})) {
         const rrec = mergedPlayers[k];
-        if (!rrec || (lrec.updatedAt || 0) > (rrec.updatedAt || 0)) mergedPlayers[k] = lrec;
+        if (!rrec || (lrec.updatedAt || 0) > (rrec.updatedAt || 0)) mergedPlayers[k] = Object.assign({}, lrec);
+        else mergedPlayers[k] = Object.assign({}, rrec);
+        // [v2.24] Never regress persistent parkour / ball rally records on restart merge!
+        if (rrec && lrec) {
+          const lp = int(lrec.parkourBestMs, 0, 36000000, 0);
+          const rp = int(rrec.parkourBestMs, 0, 36000000, 0);
+          mergedPlayers[k].parkourBestMs = (lp > 0 && rp > 0) ? Math.min(lp, rp) : Math.max(lp, rp);
+          mergedPlayers[k].parkourClears = Math.max(int(lrec.parkourClears, 0, 999999, 0), int(rrec.parkourClears, 0, 999999, 0));
+          mergedPlayers[k].ballBestRally = Math.max(int(lrec.ballBestRally, 0, 5000, 0), int(rrec.ballBestRally, 0, 5000, 0));
+        }
       }
       ladderDb.players = mergedPlayers;
       ladderDb.matches = Object.assign({}, remote.matches || {}, ladderDb.matches || {});
@@ -663,7 +672,15 @@ const peerPayload = p => ({
   skinIdx: p.skinIdx,
   x: p.x,
   y: p.y || 0,
+  vx: p.vx || 0,
+  vy: p.vy || 0,
+  grounded: p.grounded !== false,
+  crouch: p.crouch === true,
   act: p.act || 0,
+  moveId: p.moveId || "",
+  moveFrame: p.moveFrame || 0,
+  moveSeq: p.moveSeq || 0,
+  stance: p.stance || "",
   facing: p.facing,
   walking: p.walking,
   cafe: p.cafe,
@@ -1178,6 +1195,40 @@ const endWatch = id => {
   notifyWatch(id);
 };
 
+function getLobbyRecordsPayload() {
+  const parkour = [];
+  const ball = [];
+  let totalParkourClearers = 0;
+  for (const [pid, rec] of Object.entries(ladderDb.players || {})) {
+    if (!rec) continue;
+    const nick = String(rec.nickname || "Player").slice(0, 16);
+    const pMs = int(rec.parkourBestMs, 0, 36000000, 0);
+    const pClears = int(rec.parkourClears, 0, 999999, 0);
+    if (pClears > 0) totalParkourClearers++;
+    if (pClears > 0 || pMs > 0) {
+      parkour.push({ playerId: pid, nickname: nick, bestMs: pMs, clears: pClears, updatedAt: int(rec.parkourBestAt, 0, 9999999999, 0) });
+    }
+    const bBest = int(rec.ballBestRally, 0, 5000, 0);
+    if (bBest > 0) {
+      ball.push({ playerId: pid, nickname: nick, bestRally: bBest, updatedAt: int(rec.ballBestAt, 0, 9999999999, 0) });
+    }
+  }
+  parkour.sort((a, b) => {
+    const am = a.bestMs > 0 ? a.bestMs : 999999999;
+    const bm = b.bestMs > 0 ? b.bestMs : 999999999;
+    if (am !== bm) return am - bm;
+    return b.clears - a.clears;
+  });
+  ball.sort((a, b) => b.bestRally - a.bestRally);
+  return {
+    type: "lobby_records",
+    seq: nextServerSeq(),
+    totalParkourClearers,
+    parkour: parkour.slice(0, 30),
+    ball: ball.slice(0, 30)
+  };
+}
+
 // ---------- HTTP + WebSocket Server ----------
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || "").split("?")[0];
@@ -1197,7 +1248,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
     res.end(JSON.stringify({
       status: "ok",
-      protocol: "MA221",
+      protocol: "MA224",
       version: formatBuildVer(LATEST_BUILD_VER).replace(/^v/, ""),
       latestBuildVer: LATEST_BUILD_VER,
       latestVersion: formatBuildVer(LATEST_BUILD_VER),
@@ -1244,7 +1295,7 @@ wss.on("connection", (ws, req) => {
   const p = {
     id, ws, ip, pid: "", authElo: null,
     nickname: "Player", displayNickname: "Player",
-    charIdx: 0, skinIdx: 0, x: 0, y: 0, act: 0, facing: 1, walking: false, cafe: false,
+    charIdx: 0, skinIdx: 0, x: 0, y: 0, vx: 0, vy: 0, grounded: true, crouch: false, act: 0, moveId: "", moveFrame: 0, moveSeq: 0, stance: "", facing: 1, walking: false, cafe: false,
     status: "menu", spectateHost: false, opponentName: "",
     rating: ELO_START, wins: 0, losses: 0, onlineWins: 0, onlineLosses: 0,
     botWins: 0, botLosses: 0, streak: 0, bestStreak: 0,
@@ -1274,6 +1325,7 @@ wss.on("connection", (ws, req) => {
   send(ws, tourneyPayload());
   send(ws, getLeaderboardPayload());
   send(ws, getMetaStatsPayload());
+  send(ws, getLobbyRecordsPayload());
   // [v2.11 FIX] 미등록(register_profile 이전) 소켓은 절대 peer_state/presence로 브로드캐스트하지 않음 ([GL] Player 유령 원천 차단!)
 
   ws.on("pong", () => { p.alive = true; p.missedPongs = 0; });
@@ -1505,7 +1557,15 @@ wss.on("connection", (ws, req) => {
 
       case "state": {
         if (!p.registered) return;
-        if (now - p.lastMessage < 50) return;
+        const safeToken = v => String(v || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 24);
+        const nextAct = int(m.act, 0, 20, 0);
+        const nextMoveId = safeToken(m.moveId);
+        const nextMoveSeq = int(m.moveSeq, 0, 1000000000, 0);
+        const nextStance = safeToken(m.stance);
+        const nextGrounded = m.grounded !== false;
+        const nextCrouch = m.crouch === true;
+        const actionEdge = (nextAct !== p.act || nextMoveId !== p.moveId || nextMoveSeq !== p.moveSeq || nextStance !== p.stance || nextGrounded !== p.grounded || nextCrouch !== p.crouch);
+        if (now - p.lastMessage < (actionEdge ? 22 : 40)) return;
         p.lastMessage = now;
         p.lastState = now;
         const old = p.code + "|" + p.roomName + "|" + p.displayNickname;
@@ -1517,8 +1577,16 @@ wss.on("connection", (ws, req) => {
         p.charIdx = int(m.charIdx, 0, COMP_HEROES - 1, 0);
         p.skinIdx = int(m.skinIdx, 0, 7, 0);
         p.x = Number.isFinite(m.x) ? Math.max(-152.0, Math.min(152.0, m.x)) : 0;
-        p.y = Number.isFinite(m.y) ? Math.max(-1.0, Math.min(45.0, m.y)) : 0;
-        p.act = int(m.act, 0, 20, 0);
+        p.y = Number.isFinite(m.y) ? Math.max(-2.0, Math.min(900.0, m.y)) : 0;
+        p.vx = Number.isFinite(m.vx) ? Math.max(-40.0, Math.min(40.0, m.vx)) : 0;
+        p.vy = Number.isFinite(m.vy) ? Math.max(-80.0, Math.min(80.0, m.vy)) : 0;
+        p.grounded = nextGrounded;
+        p.crouch = nextCrouch;
+        p.act = nextAct;
+        p.moveId = nextMoveId;
+        p.moveFrame = int(m.moveFrame, 0, 300, 0);
+        p.moveSeq = nextMoveSeq;
+        p.stance = nextStance;
         p.facing = m.facing === -1 ? -1 : 1;
         p.walking = m.walking === true;
         p.status = VALID_STATUSES.has(m.status) ? m.status : (p.cafe ? "cafe" : "menu");
@@ -1839,6 +1907,55 @@ wss.on("connection", (ws, req) => {
         if (now - p.lastEmote < 400) break;
         p.lastEmote = now;
         broadcast({ type: "peer_emote", id, pid: p.pid, emoteIdx: emIdx }, id);
+        break;
+      }
+
+      case "lobby_records_req": {
+        send(ws, getLobbyRecordsPayload());
+        break;
+      }
+
+      case "parkour_record": {
+        if (!p.registered || !p.pid) break;
+        if (p.lastParkourRec && now - p.lastParkourRec < 20000) break;
+        p.lastParkourRec = now;
+        const rec = ladderDb.players[p.pid] || (ladderDb.players[p.pid] = { nickname: p.nickname, elo: ELO_START, updatedAt: Math.floor(now / 1000) });
+        const clearMs = int(m.clearMs, 0, 36000000, 0);
+        const cleanRun = m.cleanRun === true;
+        rec.parkourClears = int(rec.parkourClears, 0, 999999, 0) + 1;
+        const prevMs = int(rec.parkourBestMs, 0, 36000000, 0);
+        let newPb = false;
+        if (cleanRun && clearMs >= 15000 && (prevMs === 0 || clearMs < prevMs)) {
+          rec.parkourBestMs = clearMs;
+          rec.parkourBestAt = Math.floor(now / 1000);
+          newPb = true;
+        }
+        rec.updatedAt = Math.floor(now / 1000);
+        saveDbSoon();
+        broadcast(getLobbyRecordsPayload());
+        const secStr = (clearMs / 1000).toFixed(1);
+        const msgTxt = newPb
+          ? `🏔 ${p.displayNickname || p.nickname} 님이 스카이 파쿠르 정상을 돌파했습니다! (최단 ${secStr}초)`
+          : `🏔 ${p.displayNickname || p.nickname} 님이 스카이 파쿠르 정상을 완주했습니다! (${rec.parkourClears}회)`;
+        broadcast({ type: "chat", id: "system", nickname: "SYSTEM", text: msgTxt, scope: "global", status: "cafe", msgId: `pk_${now}_${id}` });
+        break;
+      }
+
+      case "ball_record": {
+        if (!p.registered || !p.pid) break;
+        if (p.lastBallRec && now - p.lastBallRec < 2500) break;
+        p.lastBallRec = now;
+        const rally = int(m.rally, 0, 5000, 0);
+        if (rally < 3) break;
+        const rec = ladderDb.players[p.pid] || (ladderDb.players[p.pid] = { nickname: p.nickname, elo: ELO_START, updatedAt: Math.floor(now / 1000) });
+        const prev = int(rec.ballBestRally, 0, 5000, 0);
+        if (rally > prev) {
+          rec.ballBestRally = rally;
+          rec.ballBestAt = Math.floor(now / 1000);
+          rec.updatedAt = Math.floor(now / 1000);
+          saveDbSoon();
+          broadcast(getLobbyRecordsPayload());
+        }
         break;
       }
     }
